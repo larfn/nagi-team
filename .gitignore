@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Build & release artifacts (published via GitHub Releases)
+dist/
+
+# Logs & temporary files
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+*.bak
+
+# Local runtime / secrets
+.env
+.env.*
+auth.json
+credentials.json

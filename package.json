@@ -1,0 +1,12 @@
+{
+  "name": "nagi-team-workspace",
+  "version": "2.4.0",
+  "private": true,
+  "type": "module",
+  "description": "Nagi Team Antigravity multi-agent plugin workspace, test suites, and automated release pipeline.",
+  "scripts": {
+    "verify": "node scripts/release.mjs --verify-only",
+    "release": "node scripts/release.mjs",
+    "release:dry": "node scripts/release.mjs --dry-run"
+  }
+}

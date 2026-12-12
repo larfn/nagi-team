@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "control-panel": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/mcp/server.mjs"],
+      "env": {
+        "NAGI_UI_HTML": "${PLUGIN_ROOT}/mcp/ui/dist/app.html"
+      }
+    }
+  }
+}
