@@ -19,7 +19,7 @@ function fixture(t, mockBody) {
   const run = (...args) => spawnSync(process.execPath, [launcher, ...args], {
     cwd: root, env, encoding: 'utf8', timeout: 20000,
   });
-  return { root, run };
+  return { root, run, env };
 }
 
 test('preserves UTF-8 stdin, blank line, tail, flags, and resume ID', (t) => {
@@ -105,4 +105,170 @@ test('file mode supplies only direct file tools and confines the permission hook
     '--out-dir', 'output/attempt', '--workspace-files');
   assert.notEqual(misplaced.status, 0);
   assert.match(misplaced.stderr, /日志目录/);
+});
+
+test('workspace-rw allows project reads, exact files and directory writes without staging', (t) => {
+  const { root, run } = fixture(t, `
+    const fs = require('node:fs');
+    const args = process.argv.slice(2);
+    const settings = JSON.parse(fs.readFileSync(args[args.indexOf('--settings') + 1]));
+    const { NAGI_CODEBUDDY_WORKSPACE, NAGI_CODEBUDDY_ALLOW_SCOPES, NAGI_CODEBUDDY_POLICY_MODE } = process.env;
+    console.log(JSON.stringify({ args, settings, env: {
+      NAGI_CODEBUDDY_WORKSPACE, NAGI_CODEBUDDY_ALLOW_SCOPES, NAGI_CODEBUDDY_POLICY_MODE
+    }}));
+  `);
+  fs.mkdirSync(path.join(root, 'src'));
+  fs.mkdirSync(path.join(root, 'other'));
+  fs.writeFileSync(path.join(root, 'task.md'), '普通项目');
+  fs.writeFileSync(path.join(root, 'other/input.txt'), 'read me');
+  fs.symlinkSync(path.join(root, 'other'), path.join(root, 'src/link'), 'junction');
+  const base = ['--task', 'task.md', '--model', 'hy4flash-free', '--out-dir', 'logs'];
+  assert.notEqual(run(...base, '--workspace-files').status, 0);
+  const result = run(...base, '--workspace-rw', '--allow-scope', 'src', '--allow-scope', 'a.txt');
+  assert.equal(result.status, 0, result.stderr);
+  const { args, settings, env } = JSON.parse(fs.readFileSync(path.join(root, 'logs/result.json')));
+  assert.equal(env.NAGI_CODEBUDDY_POLICY_MODE, 'workspace-rw');
+  assert.deepEqual(JSON.parse(env.NAGI_CODEBUDDY_ALLOW_SCOPES), ['src', 'a.txt']);
+  assert.ok(args.includes('--tools=Read,Write,Edit'));
+  assert.deepEqual(settings.permissions.deny, ['Bash', 'PowerShell', 'mcp__*']);
+  const hook = path.join(path.dirname(launcher), 'codebuddy-file-policy.cjs');
+  const check = (tool, file, expected, overrides = {}) => {
+    const res = spawnSync(process.execPath, [hook], {
+      encoding: 'utf8', env: { ...process.env, ...env, ...overrides },
+      input: JSON.stringify({ cwd: root, tool_name: tool, tool_input: { file_path: file } }),
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(JSON.parse(res.stdout).hookSpecificOutput.permissionDecision, expected, tool + ' ' + file);
+  };
+  check('Read', 'other/input.txt', 'allow');
+  for (const file of ['.env', 'src/.env.local', 'src/server.KEY', 'cert.pem', 'bundle.p12',
+    'id_rsa', 'id_ed25519', 'credentials-dev.json', '.git/config', '.npmrc', 'src/.aws/config']) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), 'fixture');
+    check('Read', file, 'deny');
+  }
+  for (const file of ['.git/config', 'node_modules/pkg/file.js', 'src/.GIT/index', 'src/node_modules/foo']) {
+    check('Write', file, 'deny', { NAGI_CODEBUDDY_ALLOW_SCOPES: '[]' });
+    check('Edit', file, 'deny', { NAGI_CODEBUDDY_ALLOW_SCOPES: JSON.stringify([file]) });
+  }
+  check('Read', 'missing.txt', 'deny');
+  check('Read', 'src', 'deny');
+  check('Write', 'a.txt', 'allow');
+  check('Edit', path.join(root, 'src/new/ok.js'), 'allow');
+  for (const file of ['a.txt.old', 'a.txt/nested', 'src2/new', '../escape', 'src/../task.md',
+    'src/link/new', 'src/NUL.txt', 'src/file:ads', 'src/COM1']) check('Write', file, 'deny');
+  for (const tool of ['Bash', 'PowerShell', 'mcp__fs']) check(tool, 'a.txt', 'deny');
+  check('Write', 'other/new', 'allow', { NAGI_CODEBUDDY_ALLOW_SCOPES: '[]' });
+  check('Write', '../escape', 'deny', { NAGI_CODEBUDDY_ALLOW_SCOPES: '[]' });
+  check('Write', 'a.txt', 'deny', { NAGI_CODEBUDDY_ALLOW_SCOPES: 'bad' });
+  check('Write', 'newdir/test.js', 'allow', { NAGI_CODEBUDDY_ALLOW_SCOPES: '["newdir/"]' });
+  check('Write', 'src/link/new', 'deny', { NAGI_CODEBUDDY_ALLOW_SCOPES: '["src/link/new"]' });
+});
+
+function streamFixture(t, body, maxBytes) {
+  const { root, run, env } = fixture(t, `
+    const fs = require('node:fs');
+    const prompt = fs.readFileSync(0, 'utf8');
+    const send = (event) => console.log(JSON.stringify(event));
+    const delta = (text) => send({type:'stream_event', event:{type:'content_block_delta', delta:{type:'text_delta', text}}});
+    ${body}
+  `);
+  fs.writeFileSync(path.join(root, 'task.md'), '回答问题');
+  if (maxBytes) env.NAGI_CB_MAX_STREAM_BYTES = String(maxBytes);
+  const res = run('--task', 'task.md', '--model', 'hy4flash-free', '--out-dir', 'out',
+    '--stream', '--idle-seconds', '1', '--timeout-seconds', '6');
+  const out = path.join(root, 'out');
+  const read = (file) => JSON.parse(fs.readFileSync(path.join(out, file)));
+  assert.ok(fs.existsSync(path.join(out, 'status.json')), res.stderr);
+  return { res, out, status: read('status.json'), result: read('result.json') };
+}
+
+test('stream cuts off periodic deltas and variable pseudo-tool loops, even with a success result', (t) => {
+  for (const body of [
+    'for (const c of "复读".repeat(25)) delta(c);',
+    'delta("abc ".repeat(25));',
+    'delta(\'Read">\'.repeat(50));',
+    'for (let i = 0; i < 20; i++) send({type:"thinking_delta", thinking:"<tool_calls:" + i});',
+    'send({type:"assistant",message:{content:[{text:"<tool_calls>".repeat(12)}]}});',
+  ]) {
+    const { status, res, result, out } = streamFixture(t, body + `
+      send({type:"result",result:"false success"}); setInterval(() => {}, 1000);
+    `);
+    assert.notEqual(res.status, 0);
+    assert.equal(status.errorCategory, 'degenerate-output', res.stderr);
+    assert.equal(status.hasFinalResult, false);
+    assert.equal(result.is_error, true);
+    assert.equal(fs.existsSync(path.join(out, 'answer.md')), false);
+  }
+});
+
+test('stream byte cap applies before logging, including an unterminated multibyte line', (t) => {
+  const { res, status, out } = streamFixture(t, `
+    send({type:'result',result:'too early'});
+    process.stdout.write('中'.repeat(100));
+  `, 200);
+  assert.notEqual(res.status, 0);
+  assert.equal(status.errorCategory, 'degenerate-output');
+  assert.equal(status.hasFinalResult, false);
+  assert.ok(fs.statSync(path.join(out, 'stream.jsonl')).size <= 200);
+});
+
+test('stream permits long Markdown rules and 25-column table separators across deltas', (t) => {
+  const markdown = [
+    ...['-', '=', '*', '_'].map((c) => c.repeat(80)),
+    '|' + '---|'.repeat(25),
+    '|' + ':---:|'.repeat(25),
+  ].join('\r\n');
+  const { res, status, result } = streamFixture(t, `
+    const text = ${JSON.stringify(markdown)};
+    for (let i = 0; i < text.length; i += 13) delta(text.slice(i, i + 13));
+    send({type:'result',result:text});
+  `);
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(status.hasFinalResult, true);
+  assert.equal(result.result, markdown);
+});
+
+test('assistant snapshots and final results do not trigger periodic delta checks', (t) => {
+  const { res, result } = streamFixture(t, `
+    const text = 'abcdefgh'.repeat(30);
+    send({type:'assistant',message:{content:[{type:'text',text}]}});
+    send({type:'result',result:text});
+  `);
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(result.result, 'abcdefgh'.repeat(30));
+});
+
+test('assistant snapshots and result do not double-count short runs of identical deltas', (t) => {
+  const { res, status } = streamFixture(t, `
+    const text = 'abc '.repeat(24);
+    delta(text);
+    send({type:'assistant',message:{content:[{type:'text',text}]}});
+    send({type:'result',result:text});
+  `);
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(status.hasFinalResult, true);
+});
+
+test('empty deltas, tool events and assistant snapshots do not keep an idle stream alive', (t) => {
+  const { res, status } = streamFixture(t, `
+    setInterval(() => {
+      delta('  '); send({type:'thinking_delta',thinking:''}); send({type:'content_block_start'});
+      send({type:'tool_use', name:'Read'}); send({type:'assistant',message:{content:[]}});
+    }, 80);
+  `);
+  assert.equal(res.status, 124, res.stderr);
+  assert.equal(status.timeoutStage, 'idle');
+  assert.equal(status.firstOutputMs, undefined);
+  assert.ok(Date.parse(status.finishedAt) - Date.parse(status.startedAt) < 4000);
+});
+
+test('real thinking and text deltas extend idle time, ro prompt explicitly forbids tools', (t) => {
+  const { res, result } = streamFixture(t, `
+    setTimeout(() => send({type:'thinking_delta',thinking:'分析中'}), 500);
+    setTimeout(() => delta('回答'), 1150);
+    setTimeout(() => send({type:'result',result:prompt}), 1750);
+  `);
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(result.result, /没有任何文件或终端工具.*Read.*Glob.*Bash.*伪工具调用/);
 });

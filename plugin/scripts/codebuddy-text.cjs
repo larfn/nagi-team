@@ -1,4 +1,4 @@
-const { spawn, spawnSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -16,6 +16,8 @@ const { values } = parseArgs({
     'idle-seconds': { type: 'string', default: '0' },
     stream: { type: 'boolean', default: false },
     'workspace-files': { type: 'boolean' },
+    'workspace-rw': { type: 'boolean' },
+    'allow-scope': { type: 'string', multiple: true, default: [] },
     resume: { type: 'string' },
     'health-file': { type: 'string' },
     'ignore-cooldown': { type: 'boolean', default: false },
@@ -32,10 +34,14 @@ const { values } = parseArgs({
 });
 
 const { task, model, resume, 'out-dir': outDir, 'max-turns': maxTurns } = values;
-const workspaceFiles = values['workspace-files'] ?? false;
+const allowScopes = values['allow-scope'];
+const workspaceRw = Boolean(values['workspace-rw'] || allowScopes.length);
+const workspaceFiles = workspaceRw || Boolean(values['workspace-files']);
 const timeoutSeconds = Number(values['timeout-seconds']);
 const idleSeconds = Number(values['idle-seconds']);
 const useStreamJson = Boolean(values.stream || idleSeconds > 0);
+const configuredLimit = Number(process.env.NAGI_CB_MAX_STREAM_BYTES);
+const maxStreamBytes = Number.isSafeInteger(configuredLimit) && configuredLimit > 0 ? configuredLimit : 4 * 1024 * 1024;
 
 if (
   !task ||
@@ -84,25 +90,49 @@ const pkgDir = path.join(
   process.env.USERPROFILE,
   '.agents/nagi-team-runtime/codebuddy/node_modules/@tencent-ai/codebuddy-code',
 );
-const { bin } = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
-const cli = path.join(pkgDir, typeof bin === 'string' ? bin : bin.codebuddy);
-fs.accessSync(cli, fs.constants.R_OK);
+let cli;
+try {
+  const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+  const entry = typeof pkg?.bin === 'string' ? pkg.bin : pkg?.bin?.codebuddy;
+  if (typeof entry !== 'string' || !entry.trim()) throw new Error('缺少有效的 bin 字段');
+  cli = path.join(pkgDir, entry);
+  if (!fs.statSync(cli).isFile()) throw new Error('bin 未指向文件');
+  fs.accessSync(cli, fs.constants.R_OK);
+} catch (error) {
+  // Exit before any model attempt. Do not echo malformed package contents.
+  const reason = error instanceof SyntaxError ? 'SyntaxError (JSON 解析失败)' : error.message;
+  console.error(`CodeBuddy package.json 预检失败：${reason}`);
+  process.exit(4);
+}
 
 const env = { ...process.env };
+delete env.NAGI_CODEBUDDY_POLICY_MODE;
+delete env.NAGI_CODEBUDDY_ALLOW_SCOPES;
 let fileSettings;
 if (workspaceFiles) {
   env.NAGI_CODEBUDDY_WORKSPACE = fs.realpathSync.native(process.cwd());
-  const attempt = path.resolve(outDir);
-  const attemptParent = fs.realpathSync.native(path.dirname(attempt));
-  const attemptPath = path.join(attemptParent, path.basename(attempt));
-  for (const directory of ['input', 'output']) {
-    const stage = path.join(env.NAGI_CODEBUDDY_WORKSPACE, directory);
-    if (!fs.lstatSync(stage).isDirectory()) {
-      throw new Error(`文件派单需要真实目录 ${directory}/`);
+  if (workspaceRw) {
+    for (const scope of allowScopes) {
+      const rel = path.relative(process.cwd(), path.resolve(scope));
+      if (!scope.trim() || path.isAbsolute(rel) || rel === '..' || rel.startsWith(`..${path.sep}`)) {
+        throw new Error(`--allow-scope 必须位于工作目录内：${scope}`);
+      }
     }
-    const relative = path.relative(stage, attemptPath);
-    if (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`)) {
-      throw new Error('派单日志目录应与 input/、output/ 分开');
+    env.NAGI_CODEBUDDY_POLICY_MODE = 'workspace-rw';
+    env.NAGI_CODEBUDDY_ALLOW_SCOPES = JSON.stringify(allowScopes);
+  } else {
+    const attempt = path.resolve(outDir);
+    const attemptParent = fs.realpathSync.native(path.dirname(attempt));
+    const attemptPath = path.join(attemptParent, path.basename(attempt));
+    for (const directory of ['input', 'output']) {
+      const stage = path.join(env.NAGI_CODEBUDDY_WORKSPACE, directory);
+      if (!fs.lstatSync(stage).isDirectory()) {
+        throw new Error(`文件派单需要真实目录 ${directory}/`);
+      }
+      const relative = path.relative(stage, attemptPath);
+      if (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`)) {
+        throw new Error('派单日志目录应与 input/、output/ 分开');
+      }
     }
   }
   delete env.CODEBUDDY_IS_SANDBOX;
@@ -168,10 +198,11 @@ function saveHealth(state) {
 }
 
 function classifyCodeBuddyError({ state, code, hasFinalResult, isErrorResult, resultText, stderrText }) {
+  if (state === 'degenerate-output') return state;
   if (state === 'timed-out') return 'timed-out';
-  if (state === 'partial') return 'partial';
   if (state === 'cancelled') return 'cancelled';
-  if (state === 'launch-failed') return 'process-error';
+  if (state === 'launch-failed') return 'preflight-error';
+  if (state === 'partial') return 'partial';
   if (state === 'exited' && code === 0 && hasFinalResult && !isErrorResult) return null;
   const combined = `${stderrText} ${resultText}`.toLowerCase();
   if (/\b(?:http|status)\s*[:=]?\s*402\b|insufficient.?balance|quota.?exceeded|usage limit|余额不足|积分不足|额度不足|额度已用尽/.test(combined)) return 'quota-exceeded';
@@ -310,25 +341,56 @@ const attemptsPath = path.join(outDir, 'attempts.jsonl');
 const finalResultPath = path.join(outDir, 'result.json');
 const finalStderrPath = path.join(outDir, 'stderr.log');
 
-function snapshotDirFingerprint(dirPath) {
-  if (!dirPath) return '';
-  try {
-    if (!fs.existsSync(dirPath)) return '';
-    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
-    const parts = [];
-    for (const e of entries) {
-      try {
-        const st = fs.statSync(path.join(dirPath, e.name));
-        parts.push(`${e.name}:${st.size}:${Math.floor(st.mtimeMs)}`);
-      } catch {}
-    }
-    return parts.sort().join('|');
-  } catch {
-    return '';
-  }
+function hasPseudoToolLoop(text) {
+  return (text.match(/Read["']>|<tool_calls?[:>]/gi) || []).length >= 12;
 }
 
-function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride = null, redaction = null, restoreFn = null, graceMod = null, outputWatchDir = null, recordUsageEvent, computeRunSavings, withJsonFileLock } = {}) {
+function isResultError(entry) {
+  return Boolean(entry?.is_error || entry?.partial || /^error(?:_|$)/.test(entry?.subtype));
+}
+
+// Track consecutive matches at each possible period across arbitrary delta boundaries.
+// Comparing against the preceding copy 24 times proves 25 copies, without backtracking.
+function createLoopDetector({ json = false } = {}) {
+  const history = new Uint16Array(32);
+  const matches = new Uint16Array(33);
+  let position = 0;
+  let lastContent = -Infinity;
+  let recent = '';
+  let pendingEscape = '';
+  return (text) => {
+    if (json) {
+      // An escape can span deltas. Normalize formatting escapes before comparing periods.
+      const raw = pendingEscape + text;
+      pendingEscape = '';
+      text = raw.replace(/\\(u[\da-fA-F]{4}|["\\/bfnrt])|\\(?:u[\da-fA-F]{0,3})?$/g, (match, escape) => {
+        if (!escape) {
+          pendingEscape = match;
+          return '';
+        }
+        return escape[0] === 'u' ? String.fromCharCode(parseInt(escape.slice(1), 16)) : ' ';
+      });
+    }
+    for (let i = 0; i < text.length; i++, position++) {
+      const code = text.charCodeAt(i);
+      // Markdown rules, alignment rows and indentation can repeat indefinitely.
+      if (!/[-=*/_|:+~\s]/.test(text[i])) lastContent = position;
+      for (let period = 2; period <= 32 && period <= position; period++) {
+        matches[period] = history[(position - period) & 31] === code ? matches[period] + 1 : 0;
+        if (matches[period] >= period * 24 && position - lastContent < period) return true;
+      }
+      history[position & 31] = code;
+    }
+    // Varying arguments can hide a loop from the exact-period test.
+    for (let i = 0; i < text.length; i += 512) {
+      recent = (recent + text.slice(i, i + 512)).slice(-1536);
+      if (hasPseudoToolLoop(recent)) return true;
+    }
+    return false;
+  };
+}
+
+function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride = null, redaction = null, restoreFn = null, killProcessTree, recordUsageEvent, computeRunSavings, withJsonFileLock } = {}) {
   return new Promise((resolve) => {
     const usePipeStdin = typeof stdinOverride === 'string';
     const input = usePipeStdin ? 'pipe' : fs.openSync(task, 'r');
@@ -357,7 +419,9 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
     const startedAt = new Date().toISOString();
     const startMs = Date.now();
     let firstOutputMs = null;
-    const child = spawn(process.execPath, args, { env, stdio: [input, 'pipe', 'pipe'], windowsHide: true });
+    const child = spawn(process.execPath, args, {
+      env, stdio: [input, 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32',
+    });
     if (usePipeStdin) {
       child.stdin.on('error', () => {});
       child.stdin.end(stdinOverride, 'utf8');
@@ -378,6 +442,9 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
     let launchError;
     let stopError;
     let stderrSample = '';
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let streamActualCredits = null;
 
     function saveStatus(details = {}) {
       const status = { state, startedAt, timeoutSeconds, model: attemptModel, pid: child.pid, ...details };
@@ -386,74 +453,51 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
     }
 
     function stop(reason, stage) {
-      if (state !== 'running' || child.exitCode !== null || child.signalCode !== null) return;
+      if (state !== 'running') return;
       state = reason;
+      clearTimeout(idleTimer);
+      clearTimeout(totalTimer);
       if (stage) timeoutStage = stage;
-      if (!child.pid) return;
-      const taskkill = path.join(process.env.SystemRoot ?? 'C:/Windows', 'System32/taskkill.exe');
-      const stopped = spawnSync(taskkill, ['/PID', String(child.pid), '/T', '/F'], {
-        windowsHide: true,
-        stdio: 'ignore',
-        timeout: 5000,
-      });
-      if (stopped.status !== 0 && !child.kill()) stopError = '未能确认子进程已终止';
+      // A final unterminated JSON line may be decoded after the child already exited.
+      if (child.exitCode === null && child.signalCode === null && !killProcessTree(child.pid, child)) {
+        stopError = '未能确认子进程已终止';
+      }
+      if (reason === 'degenerate-output' || reason === 'timed-out') {
+        saveStatus({
+          errorCategory: reason, timeoutStage, hasFinalResult: false,
+          firstOutputMs: firstOutputMs ?? undefined, actualCredits: streamActualCredits, inputTokens, outputTokens,
+        });
+      }
     }
 
     saveStatus();
     const totalTimer = setTimeout(() => stop('timed-out', 'total'), timeoutSeconds * 1000);
     const stdoutDecoder = new StringDecoder('utf8');
     const stderrDecoder = new StringDecoder('utf8');
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let lastGraceCpuMs = null;
-    let lastGraceDirFp = snapshotDirFingerprint(outputWatchDir);
-    let graceExtended = false;
+    let streamBytes = 0;
+    const isDeltaLoop = createLoopDetector();
+    const isJsonLoop = createLoopDetector({ json: true });
     let ndjsonCarry = '';
     let streamResultEvent = null;
     let streamDeltaText = '';
-    let streamActualCredits = null;
-    let sawThinking = false;
+    let lastDeltaType;
 
     const idleMs = idleSeconds > 0 && idleSeconds < timeoutSeconds ? idleSeconds * 1000 : 0;
-    const graceGuard =
-      idleMs > 0 && graceMod?.createGracefulTimer
-        ? graceMod.createGracefulTimer({
-            softMs: idleMs,
-            graceMs: Math.min(25_000, Math.max(150, Math.round(idleMs * 0.35))),
-            pollMs: Math.min(3_000, Math.max(50, Math.round(Math.min(25_000, Math.max(150, Math.round(idleMs * 0.35))) / 4))),
-            maxExtensions: 2,
-            checkActivity: async () => {
-              const curDirFp = snapshotDirFingerprint(outputWatchDir);
-              const dirChanged = Boolean(outputWatchDir && curDirFp !== lastGraceDirFp);
-              lastGraceDirFp = curDirFp;
-              const cpuMs = await graceMod.getProcessCpuMs(child.pid);
-              const cpuDelta = cpuMs != null && lastGraceCpuMs != null && cpuMs - lastGraceCpuMs >= 25;
-              if (cpuMs != null) lastGraceCpuMs = cpuMs;
-              if (dirChanged) return { active: true, reason: 'output-file-growth' };
-              if (cpuDelta) return { active: true, reason: 'cpu-active' };
-              return { active: false };
-            },
-            onEnterGrace: async ({ graceMs: gMs }) => {
-              lastGraceDirFp = snapshotDirFingerprint(outputWatchDir);
-              writeActiveRun({ phase: `超时复核中 (+${Math.max(1, Math.round(gMs / 1000))}s)` });
-              lastGraceCpuMs = await graceMod.getProcessCpuMs(child.pid);
-            },
-            onExtend: ({ reason }) => {
-              graceExtended = true;
-              writeActiveRun({ phase: `活跃推进·已续期 (${reason})` });
-            },
-            onHardTimeout: () => stop('timed-out', 'idle'),
-          })
-        : null;
+    const idleTimer = idleMs ? setTimeout(() => stop('timed-out', 'idle'), idleMs) : null;
 
     function captureUsage(ev) {
-      const credits = ev?._meta?.['codebuddy.ai/sessionCost']?.total?.credits;
-      if (Number.isFinite(credits)) streamActualCredits = credits;
+      const turn = ev?._meta?.['codebuddy.ai/turnUsage']?.total;
+      const session = ev?._meta?.['codebuddy.ai/sessionCost']?.total;
       const usage = ev?.usage ?? ev?.message?.usage;
-      const input = usage?.input_tokens ?? usage?.inputTokens;
-      const output = usage?.output_tokens ?? usage?.outputTokens;
-      if (Number.isFinite(input)) inputTokens = input;
-      if (Number.isFinite(output)) outputTokens = output;
+      const credits = turn?.credits ?? session?.credits ?? usage?.credits ?? usage?.credit;
+      const tokens = turn?.usage ?? usage ?? session?.usage;
+      const input = tokens?.input_tokens ?? tokens?.inputTokens;
+      const output = tokens?.output_tokens ?? tokens?.outputTokens;
+      // Assistant snapshots can replay a single step or placeholder zeroes after a cumulative update.
+      const final = ev?.type === 'result' && !isResultError(ev);
+      if (Number.isFinite(credits) && (final || credits >= (streamActualCredits ?? 0))) streamActualCredits = credits;
+      if (Number.isFinite(input) && (final || input >= inputTokens)) inputTokens = input;
+      if (Number.isFinite(output) && (final || output >= outputTokens)) outputTokens = output;
     }
 
     function handleStreamLine(line) {
@@ -464,28 +508,52 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
       const inner = ev.type === 'stream_event' ? ev.event : ev;
       captureUsage(ev);
       if (inner !== ev) captureUsage(inner);
+      const content = inner?.message?.content;
+      const toolStart = inner?.type === 'content_block_start' && inner.content_block?.type === 'tool_use';
+      const toolMessage = Array.isArray(content) && (
+        (inner.type === 'assistant' && content.some(b => b?.type === 'tool_use')) ||
+        (inner.type === 'user' && content.some(b => b?.type === 'tool_result'))
+      );
+      if (toolStart || toolMessage) idleTimer?.refresh();
       const event = inner?.type === 'content_block_delta' ? inner.delta : inner;
-      if (!['thinking_delta', 'text_delta', 'content_block_start', 'tool_use', 'assistant', 'result'].includes(event?.type)) return;
-      graceGuard?.touch();
-      if (event.type === 'thinking_delta' && !sawThinking) {
-        sawThinking = true;
-        writeActiveRun({ phase: '思考中' });
-      } else if (event.type === 'text_delta' && typeof event.text === 'string') {
-        streamDeltaText += event.text;
-        if (firstOutputMs === null) {
-          firstOutputMs = Date.now() - startMs;
-          writeActiveRun({ phase: '生成中' });
-        }
+      // Only deltas establish periodic repetition. Snapshots can replay prior text.
+      if (event?.type === 'result') {
+        streamResultEvent = event;
+        return;
       }
-      if (ev.type === 'result') streamResultEvent = ev;
+      if (event?.type === 'assistant') {
+        const body = Array.isArray(content) ? content.map((b) => b?.text || b?.thinking || '').join('') : content;
+        if (typeof body === 'string' && hasPseudoToolLoop(body)) stop('degenerate-output');
+        return;
+      }
+      const thinking = event?.type === 'thinking_delta';
+      const json = event?.type === 'input_json_delta';
+      const delta = json ? event.partial_json
+        : thinking ? event.thinking ?? event.text
+        : event?.type === 'text_delta' ? event.text : null;
+      if (typeof delta !== 'string' || !delta) return;
+      if (json ? isJsonLoop(delta) : isDeltaLoop(delta)) return stop('degenerate-output');
+      if (!thinking && !json) streamDeltaText += delta;
+      if (!delta.trim()) return;
+      idleTimer?.refresh();
+      if (!thinking && firstOutputMs === null) firstOutputMs = Date.now() - startMs;
+      if (lastDeltaType !== event.type) {
+        lastDeltaType = event.type;
+        writeActiveRun({ phase: thinking ? '思考中' : json ? '生成工具参数' : '生成中' });
+      }
     }
 
     child.stdout.on('data', (chunk) => {
-      const text = stdoutDecoder.write(chunk);
+      if (state !== 'running') return;
       if (useStreamJson) {
-        ndjsonCarry += text;
+        streamBytes += chunk.length;
+        if (streamBytes > maxStreamBytes) return stop('degenerate-output');
+      }
+      resultStream.write(chunk);
+      if (useStreamJson) {
+        ndjsonCarry += stdoutDecoder.write(chunk);
         let nl;
-        while ((nl = ndjsonCarry.indexOf('\n')) !== -1) {
+        while (state === 'running' && (nl = ndjsonCarry.indexOf('\n')) !== -1) {
           handleStreamLine(ndjsonCarry.slice(0, nl));
           ndjsonCarry = ndjsonCarry.slice(nl + 1);
         }
@@ -493,7 +561,6 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
         firstOutputMs = Date.now() - startMs;
         writeActiveRun({ phase: '生成中' });
       }
-      resultStream.write(text);
     });
     child.stderr.on('data', (chunk) => {
       const text = stderrDecoder.write(chunk);
@@ -509,25 +576,33 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
 
     child.on('close', (code, signal) => {
       clearTimeout(totalTimer);
-      graceGuard?.stop();
+      clearTimeout(idleTimer);
       process.removeListener('SIGINT', onSigInt);
       process.removeListener('SIGTERM', onSigTerm);
       const tail = stdoutDecoder.end();
       const stderrTail = stderrDecoder.end();
       if (useStreamJson) ndjsonCarry += tail;
       stderrSample += stderrTail;
-      resultStream.end(tail);
+      resultStream.end();
       stderrStream.end(stderrTail);
 
       const finish = () => {
-        if (useStreamJson && ndjsonCarry.trim()) {
+        if (state === 'running' && useStreamJson && ndjsonCarry.trim()) {
           handleStreamLine(ndjsonCarry);
           ndjsonCarry = '';
         }
         if (activeRun.isCancelled()) state = 'cancelled';
+        // Detect CLI loader failures before synthesizing a partial stream result.
+        if (state === 'running' && code !== 0 && resultStream.bytesWritten === 0 && !launchError) {
+          launchError = stderrSample.split(/\r?\n/).find((line) =>
+            /Cannot find (?:package|module)|ERR_(?:MODULE_NOT_FOUND|INVALID_PACKAGE_CONFIG)|^SyntaxError:|Invalid package config/i.test(line));
+        }
         if (state === 'running') state = launchError ? 'launch-failed' : 'exited';
         if (useStreamJson) {
-          if (streamResultEvent) {
+          if (state === 'degenerate-output') {
+            streamResultEvent = null;
+            fs.writeFileSync(resultPath, JSON.stringify({ type: 'result', subtype: state, is_error: true, result: '' }));
+          } else if (streamResultEvent) {
             fs.writeFileSync(resultPath, `${JSON.stringify(streamResultEvent)}\n`, 'utf8');
           } else {
             if (state === 'exited' || (state === 'timed-out' && streamDeltaText.trim())) state = 'partial';
@@ -562,7 +637,7 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
             const entries = [output].flat();
             const resultEntry = entries.find((entry) => entry?.type === 'result');
             hasFinalResult = Boolean(resultEntry && !resultEntry.partial && (!useStreamJson || streamResultEvent));
-            isErrorResult = Boolean(resultEntry?.is_error || resultEntry?.partial || resultEntry?.subtype === 'error');
+            isErrorResult = isResultError(resultEntry);
             reportedModel =
               resultEntry?.providerData?.model ||
               resultEntry?._meta?.['codebuddy.ai/sessionCost']?.members?.[0]?.models?.[0];
@@ -571,6 +646,14 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
           } catch (error) {
             if (!(error instanceof SyntaxError)) throw error;
           }
+        }
+        // The CLI can put the reason in errors[] or errors_info instead of result.
+        // Only expose the matched diagnostic, never the full response or tool arguments.
+        const turnLimit = /Max turns\s*\(\d+\)\s+exceeded/i;
+        let turnError;
+        if (isErrorResult || code !== 0 || !hasFinalResult) {
+          if (hasFinalResult) turnError = resultText.match(turnLimit)?.[0];
+          turnError ??= stderrSample.match(turnLimit)?.[0];
         }
         const errorCategory = classifyCodeBuddyError({
           state: timeoutStage ? 'timed-out' : state,
@@ -601,7 +684,7 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
           hasStdout,
           hasFinalResult,
           errorCategory: errorCategory || undefined,
-          graceExtended: graceExtended || undefined,
+          errorMessage: launchError ?? turnError,
           launchError,
           stopError,
         };
@@ -653,7 +736,6 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
   const envelopeMod = await import(pathToFileURL(path.join(__dirname, 'lib', 'task-envelope.mjs')).href);
   const resilienceMod = await import(pathToFileURL(path.join(__dirname, 'lib', 'resilience.mjs')).href);
   const routeLearningMod = await import(pathToFileURL(path.join(__dirname, 'lib', 'route-learning.mjs')).href);
-  const graceMod = await import(pathToFileURL(path.join(__dirname, 'lib', 'grace-timeout.mjs')).href);
   const { createActiveRun, deriveTaskLabel, recordDispatchTrace } = await import('./lib/run-tracker.mjs');
   const { recordUsageEvent } = await import('./lib/config-store.mjs');
   const ticketMod = await import(pathToFileURL(path.join(__dirname, 'lib', 'ticket-engine.mjs')).href);
@@ -703,10 +785,12 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
   const explicitEnv = values.envelope ? true : values['no-envelope'] ? false : null;
   const useEnvelope = !resume && envelopeMod.shouldInjectEnvelope(envPolicy, { isWritable: workspaceFiles, explicitFlag: explicitEnv });
   const envWrapped = useEnvelope
-    ? envelopeMod.wrapWithTaskEnvelope(ctxRes.prompt, { allowedFiles: values['lock-file'], isWritable: workspaceFiles })
+    ? envelopeMod.wrapWithTaskEnvelope(ctxRes.prompt, { allowedFiles: workspaceRw ? allowScopes : values['lock-file'], isWritable: workspaceFiles })
     : { text: ctxRes.prompt, injected: false };
-  const finalPromptText = envWrapped.text;
-  const usePromptOverride = redaction.count > 0 || ctxRes.action === 'sliced' || envWrapped.injected;
+  // Preserve byte-for-byte stdin for the legacy non-streaming resume transport.
+  const finalPromptText = workspaceFiles || (resume && !useStreamJson)
+    ? envWrapped.text : envelopeMod.withTextOnlyNotice(envWrapped.text);
+  const usePromptOverride = finalPromptText !== promptText;
 
   let fileLockHandle = { lockedPaths: [], release: () => {} };
   if (envPolicy.enableFileLocks && values['lock-file'].length > 0) {
@@ -723,8 +807,9 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
       throw lockErr;
     }
   }
-  const outputWatchDir = workspaceFiles ? path.join(env.NAGI_CODEBUDDY_WORKSPACE, 'output') : null;
-  const beforeSnap = outputWatchDir ? envelopeMod.snapshotDirectoryState(outputWatchDir) : null;
+  const outputWatchDir = workspaceRw ? process.cwd() : workspaceFiles ? path.join(env.NAGI_CODEBUDDY_WORKSPACE, 'output') : null;
+  const snapshot = () => envelopeMod.snapshotDirectoryState(outputWatchDir, 1200, outDir);
+  const beforeSnap = outputWatchDir ? snapshot() : null;
 
   const isSingle = effectiveModels.length === 1;
   const runStartedAt = new Date().toISOString();
@@ -742,8 +827,7 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
         stdinOverride: usePromptOverride ? finalPromptText : null,
         redaction,
         restoreFn,
-        graceMod,
-        outputWatchDir,
+        killProcessTree: resilienceMod.killProcessTree,
         recordUsageEvent,
         computeRunSavings: ticketMod.computeRunSavings,
         withJsonFileLock: resilienceMod.withJsonFileLock,
@@ -790,12 +874,15 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
       if (
         succeeded ||
         record.state === 'cancelled' ||
+        record.errorCategory === 'preflight-error' ||
         record.errorCategory === 'auth-failed'
       ) {
         break;
       }
       // For --workspace-files, stop fallback if the previous attempt already wrote files to output/.
-      if (workspaceFiles) {
+      if (workspaceRw) {
+        if (!isSingle && envelopeMod.assessWriteChanges({ beforeDir: beforeSnap, afterDir: snapshot() }).status !== 'unchanged') break;
+      } else if (workspaceFiles) {
         const outputDir = path.join(env.NAGI_CODEBUDDY_WORKSPACE, 'output');
         if (fs.existsSync(outputDir) && fs.readdirSync(outputDir).length > 0) {
           break;
@@ -808,7 +895,7 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
   }
 
   const touchedFiles = beforeSnap && outputWatchDir
-    ? envelopeMod.diffDirectorySnapshots(beforeSnap, envelopeMod.snapshotDirectoryState(outputWatchDir))
+    ? envelopeMod.diffDirectorySnapshots(beforeSnap, snapshot())
     : [];
   if (touchedFiles.length > 0 || envWrapped.injected) {
     try {

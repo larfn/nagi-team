@@ -9,6 +9,8 @@ import {
   acquireFileLocks,
   classifyFailure,
   findCodexBinary,
+  hasCodexProgress,
+  isCodexCatalogError,
   killProcessTree,
   loadHealth,
   orderRoutesByHealth,
@@ -129,7 +131,7 @@ export async function runCodexAttempt({
   let launchError;
   let lastErrorText = '';
   let turnCompleted = false;
-  let turnFailed = false;
+  let catalogRejected = false;
   let lastAgentMessage = '';
   let stderrText = '';
 
@@ -322,6 +324,20 @@ export async function runCodexAttempt({
       if (!trimmed) return;
       try {
         const ev = JSON.parse(trimmed);
+        // Even a failed turn can report output usage without a thread.started event.
+        if (ev.usage?.output_tokens > 0 || (ev.type === 'turn.completed' && ev.usage)) {
+          observed.usage = ev.usage;
+        }
+        if (ev.type === 'turn.failed' || ev.type === 'error') {
+          catalogRejected ||= isCodexCatalogError(trimmed);
+          lastErrorText = ev.error?.message ?? ev.message ?? JSON.stringify(ev.error ?? ev);
+          return;
+        }
+        const itemType = ev.item?.type || '';
+        if (/tool|command|file_change|web_search/i.test(itemType || ev.type) ||
+            [ev.item?.text, ev.delta, ev.delta?.text, ev.text].some((v) => typeof v === 'string' && v.trim())) {
+          observed.hasOutputOrTool = true;
+        }
         if (ev.type === 'thread.started' && ev.thread_id) {
           observed.threadId = ev.thread_id;
           progressGuard.touch();
@@ -342,15 +358,7 @@ export async function runCodexAttempt({
           if (ev.item?.type === 'agent_message' && typeof ev.item.text === 'string') {
             lastAgentMessage = ev.item.text;
           }
-          if (ev.type === 'turn.completed') {
-            turnCompleted = true;
-            if (ev.usage) observed.usage = ev.usage;
-          }
-        } else if (ev.type === 'turn.failed') {
-          turnFailed = true;
-          lastErrorText = ev.error?.message ?? JSON.stringify(ev.error ?? {});
-        } else if (ev.type === 'error' && ev.message) {
-          lastErrorText = ev.message;
+          if (ev.type === 'turn.completed') turnCompleted = true;
         } else if (ev.type) {
           progressGuard.touch();
         }
@@ -431,7 +439,7 @@ export async function runCodexAttempt({
       } else if (code === 0 && turnCompleted && hasContent) {
         observed.state = 'completed';
       } else {
-        const errorCategory = classifyFailure({
+        const errorCategory = catalogRejected || isCodexCatalogError(stderrText) ? 'model-not-found' : classifyFailure({
           message: `${lastErrorText} ${stderrText}`,
           exitCode: code,
           hasContent,
@@ -566,12 +574,7 @@ export async function dispatchCodex({
 
     // Premium-token guard: once Codex produced real events/output or real token consumption, NEVER restart
     // the same task from scratch on another Codex model. (0-output hangs right after turn.started may still failover.)
-    const madeProgress = Boolean(
-      attempt.observed.threadId &&
-      (attempt.observed.firstEventMs != null ||
-        (attempt.observed.usage?.output_tokens || 0) > 0 ||
-        (attempt.observed.realUsage?.totalTokens || 0) > 0),
-    );
+    const madeProgress = hasCodexProgress(attempt.observed, attempt.content);
     if (
       attempt.observed.state === 'completed' ||
       attempt.observed.state === 'cancelled' ||
@@ -723,7 +726,7 @@ async function main() {
     }
   }
   const watchDir = isWritable ? (cwd || process.cwd()) : null;
-  const beforeSnap = watchDir ? snapshotDirectoryState(watchDir) : null;
+  const beforeSnap = watchDir ? snapshotDirectoryState(watchDir, 1200, outDir) : null;
   const beforeScope = isWritable && values['lock-file'].length > 0 ? snapshotScopedFiles(values['lock-file'], watchDir || process.cwd()) : null;
 
   const taskLabel = deriveTaskLabel(rawPrompt, values.label);
@@ -825,7 +828,7 @@ async function main() {
     }));
     // P0-03: compute file diff BEFORE releasing file locks!
     if (isWritable) {
-      const afterSnap = watchDir ? snapshotDirectoryState(watchDir) : null;
+      const afterSnap = watchDir ? snapshotDirectoryState(watchDir, 1200, outDir) : null;
       const afterScope = beforeScope ? snapshotScopedFiles(values['lock-file'], watchDir || process.cwd()) : null;
       writeAssess = assessWriteChanges({ beforeScope, afterScope, beforeDir: beforeSnap, afterDir: afterSnap });
     }

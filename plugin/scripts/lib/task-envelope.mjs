@@ -19,14 +19,20 @@ export function shouldInjectEnvelope(policy, { isWritable = false, explicitFlag 
   return Boolean(isWritable);
 }
 
+const textOnlyNotice = '当前为纯文本模式，没有任何文件或终端工具。严禁调用 Read、Glob、Bash 等工具或输出伪工具调用标签。请直接基于已提供的上下文作答，信息不足时说明缺失内容。';
+
+export function withTextOnlyNotice(prompt) {
+  return prompt.startsWith(textOnlyNotice) ? prompt : `${textOnlyNotice}\n\n${prompt}`;
+}
+
 export function wrapWithTaskEnvelope(prompt, { allowedFiles = [], isWritable = false } = {}) {
   const raw = String(prompt ?? '');
   if (raw.includes('[Nagi Task Envelope')) {
     return { text: raw, injected: false };
   }
   const scopeNote =
-    allowedFiles.length > 0
-      ? `\n允许修改的文件范围：${allowedFiles.map((f) => path.basename(f)).join('、')}`
+    isWritable && allowedFiles.length > 0
+      ? `\n允许修改的文件范围：${allowedFiles.map((f) => path.isAbsolute(f) ? path.basename(f) : f).join('、')}`
       : '';
   const envelope = [
     '',
@@ -72,7 +78,7 @@ export function diffScopedSnapshots(beforeMap, afterMap) {
   return changed.sort();
 }
 
-export function snapshotDirectoryState(rootDir, maxFiles = 1200) {
+export function snapshotDirectoryState(rootDir, maxFiles = 1200, excludeDir = null) {
   const map = new Map();
   let truncated = false;
   if (!rootDir || !fs.existsSync(rootDir)) {
@@ -104,6 +110,7 @@ export function snapshotDirectoryState(rootDir, maxFiles = 1200) {
       }
       if (skip.has(entry.name)) continue;
       const full = path.join(dir, entry.name);
+      if (excludeDir && !path.relative(excludeDir, full)) continue;
       if (entry.isDirectory()) {
         walk(full, depth + 1);
       } else if (entry.isFile()) {

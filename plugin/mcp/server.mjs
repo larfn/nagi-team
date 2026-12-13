@@ -449,7 +449,7 @@ function readResultFile(dir, name) {
 }
 
 const server = new Server(
-  { name: 'nagi-team-control-panel', version: '2.4.0' },
+  { name: 'nagi-team-control-panel', version: '2.4.1' },
   { capabilities: { resources: {}, tools: {} } },
 );
 

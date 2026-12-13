@@ -21,6 +21,7 @@ import {
 import {
   DEFAULT_HEALTH_PATH,
   DEFAULT_RUNTIME_DIR,
+  hasCodexProgress,
   loadHealth,
   orderRoutesByHealth,
   withJsonFileLock,
@@ -47,7 +48,7 @@ import {
 
 import { collectAllQuotas } from './lib/quota-probe.mjs';
 import { redactText, restoreText, shouldRedactChannel } from './lib/redactor.mjs';
-import { snapshotScopedFiles, snapshotDirectoryState, assessWriteChanges } from './lib/task-envelope.mjs';
+import { snapshotScopedFiles, snapshotDirectoryState, assessWriteChanges, withTextOnlyNotice } from './lib/task-envelope.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -62,11 +63,12 @@ function spawnNodeAsync(args, { cwd, env } = {}) {
     });
     let stdout = '';
     let stderr = '';
+    child.stderr.setEncoding('utf8');
     child.stdout.on('data', (c) => {
       if (stdout.length < 12000) stdout += c.toString('utf8');
     });
     child.stderr.on('data', (c) => {
-      if (stderr.length < 12000) stderr += c.toString('utf8');
+      if (stderr.length < 12000) stderr += c.slice(0, 12000 - stderr.length);
     });
     child.on('error', (err) => {
       resolve({ exitCode: 1, stdout, stderr: `${stderr}\n${err.message}`, durationMs: Date.now() - started });
@@ -75,6 +77,26 @@ function spawnNodeAsync(args, { cwd, env } = {}) {
       resolve({ exitCode: code ?? 1, stdout, stderr, durationMs: Date.now() - started });
     });
   });
+}
+
+function readAttemptStatus(attemptDir, res) {
+  try {
+    const status = JSON.parse(fs.readFileSync(path.join(attemptDir, 'status.json'), 'utf8'));
+    if (status?.state || status?.errorCategory) return status;
+  } catch {}
+  if (!res.exitCode) return {};
+  // Skip Node's source location, code excerpt and stack frames for uncaught errors.
+  const lines = res.stderr.split(/\r?\n/).map((s) => s.trim()).filter((s) =>
+    s && !/^(?:at |node:|file:\/\/|Node\.js |throw |\^+|\[Nagi )|:\d+(?::\d+)?$/.test(s));
+  const message = lines.find((s) => /^\w*Error(?: \[.*?\])?:/.test(s)) || lines[0] || '';
+  const preflight = [2, 4, 5].includes(res.exitCode) ||
+    /SyntaxError|ERR_INVALID_PACKAGE_CONFIG|Cannot find package|invalid (?:package|bin)|package\.json.*\bbin\b|JSON\.parse/i.test(message) ||
+    /ENOENT|EACCES|EPERM|EEXIST|ENOTDIR|MODULE_NOT_FOUND|ERR_PARSE_ARGS|Cannot find module|Unknown option|必填参数|--allow-scope|文件派单需要|日志目录|未找到 Codex CLI|无法读取团队配置|任务卡为空|等待时间须|单尝试上限|网关.*未启动|无法安全传递/i.test(message);
+  return {
+    errorCategory: res.exitCode === 124 ? 'timed-out' : res.exitCode === 130 ? 'cancelled'
+      : preflight ? 'preflight-error' : 'process-error',
+    errorMessage: message,
+  };
 }
 
 function detectChannelForRoute(routeId) {
@@ -134,8 +156,7 @@ async function defaultExecuteSingleRoute({
     for (const f of scope || []) args.push('--lock-file', f);
     args.push('--health-file', path.resolve(healthPath));
     const res = await spawnNodeAsync(args, { cwd, env });
-    let status = {};
-    try { status = JSON.parse(fs.readFileSync(path.join(attemptDir, 'status.json'), 'utf8')); } catch {}
+    const status = readAttemptStatus(attemptDir, res);
     let content = '';
     for (const name of ['reply.txt', 'reply-1.txt']) {
       try { content = fs.readFileSync(path.join(attemptDir, name), 'utf8').trim(); } catch {}
@@ -153,6 +174,8 @@ async function defaultExecuteSingleRoute({
         : ok ? null : (status.errorCategory || (res.exitCode === 124 ? 'timed-out' : res.exitCode === 130 ? 'cancelled' : 'process-error')),
       threadId: status.threadId || null,
       turnStartedMs: status.turnStartedMs ?? null,
+      hasOutputOrTool: status.hasOutputOrTool,
+      errorMessage: status.errorMessage,
       firstEventMs: status.firstEventMs ?? null,
       relayBlocked: status.relayBlocked || null,
       writeChangeStatus: status.writeChangeStatus || null,
@@ -169,13 +192,16 @@ async function defaultExecuteSingleRoute({
 
   if (channel === 'codebuddy') {
     const model = routeId.slice('codebuddy/'.length);
+    const override = env.NAGI_CB_MAX_TURNS?.trim();
+    const maxTurns = /^[1-9]\d*$/.test(override) && Number.isSafeInteger(Number(override))
+      ? override : mode === 'rw' ? '24' : '2';
     const args = [
       path.join(__dirname, 'codebuddy-text.cjs'),
       '--task', taskFilePath,
       '--model', model,
       '--stream',
       '--no-restore',
-      '--max-turns', mode === 'rw' ? '8' : '2',
+      '--max-turns', maxTurns,
       '--idle-seconds', String(to.idleSeconds || 90),
       '--timeout-seconds', String(to.totalSeconds || 300),
       '--out-dir', attemptDir,
@@ -183,18 +209,24 @@ async function defaultExecuteSingleRoute({
       '--ignore-cooldown',
     ];
     args.push('--health-file', path.resolve(healthPath));
-    if (mode === 'rw') args.push('--workspace-files');
+    if (mode === 'rw') {
+      // An unscoped staged task must keep input read-only even via the unified entry.
+      const staged = !scope?.length && ['input', 'output'].every((name) =>
+        fs.lstatSync(path.join(cwd, name), { throwIfNoEntry: false })?.isDirectory());
+      args.push(staged ? '--workspace-files' : '--workspace-rw');
+      for (const f of scope || []) args.push('--allow-scope', f);
+    }
     if (taskType) args.push('--task-type', taskType);
     for (const f of scope || []) args.push('--lock-file', f);
     const res = await spawnNodeAsync(args, { cwd, env });
-    let status = {};
-    try { status = JSON.parse(fs.readFileSync(path.join(attemptDir, 'status.json'), 'utf8')); } catch {}
+    const status = readAttemptStatus(attemptDir, res);
     const clean = extractCleanCodeBuddyAnswer(path.join(attemptDir, 'result.json'), path.join(attemptDir, 'answer.md'));
     const ok = res.exitCode === 0 && status.state === 'exited' && Boolean(status.hasFinalResult && clean.text);
     return {
       ok,
       route: routeId,
       channel: 'codebuddy',
+      errorMessage: status.errorMessage,
       model,
       exitCode: res.exitCode,
       state: status.state || (ok ? 'completed' : 'failed'),
@@ -227,8 +259,7 @@ async function defaultExecuteSingleRoute({
   ];
   if (taskType) args.push('--task-type', taskType);
   const res = await spawnNodeAsync(args, { cwd, env });
-  let status = {};
-  try { status = JSON.parse(fs.readFileSync(path.join(attemptDir, 'status.json'), 'utf8')); } catch {}
+  const status = readAttemptStatus(attemptDir, res);
   const replyPath = path.join(attemptDir, status.state === 'partial' ? `reply-${status.attemptCount || 1}.txt` : 'reply.txt');
   const content = fs.existsSync(replyPath) ? fs.readFileSync(replyPath, 'utf8').trim() : '';
   const ok = res.exitCode === 0 && status.state === 'completed' && Boolean(content);
@@ -236,6 +267,7 @@ async function defaultExecuteSingleRoute({
     ok,
     route: routeId,
     channel: detectChannelForRoute(routeId),
+    errorMessage: status.errorMessage,
     model: routeId.replace(/^our-free-model\//, ''),
     exitCode: res.exitCode,
     state: status.state || (ok ? 'completed' : 'failed'),
@@ -548,7 +580,7 @@ export async function runUnifiedDispatch({
     stickySkipped = stickyRes.avoided.map((a) => a.route);
   }
 
-  candidateChain = candidateChain.slice(0, Math.max(1, maxRelays));
+  const attemptLimit = Math.min(candidateChain.length, Math.max(1, maxRelays));
   if (candidateChain.length === 0) {
     const { ticket, markdown } = formatDeliveryTicket({
       status: 'FAIL',
@@ -602,8 +634,8 @@ export async function runUnifiedDispatch({
       route: candidateChain[0],
       model: candidateChain[0],
       taskLabel,
-      phase: `路由就绪 (${candidateChain.length} 级接力)`,
-      totalCandidates: candidateChain.length,
+      phase: `路由就绪 (${attemptLimit} 级接力)`,
+      totalCandidates: attemptLimit,
     }, runtimeDir);
   });
   if (!activeRun) {
@@ -614,6 +646,7 @@ export async function runUnifiedDispatch({
   }
   const materializedTaskPath = path.join(finalOutDir, 'task.md');
   const attempts = [];
+  const blockedChannels = new Set();
   let winner = null;
   let lastAttempt = null;
   let partialReason = '';
@@ -631,12 +664,15 @@ export async function runUnifiedDispatch({
   try {
     fs.mkdirSync(finalOutDir, { recursive: true });
     fs.writeFileSync(materializedTaskPath, `${redaction.text}\n`, 'utf8');
-    for (let i = 0; i < candidateChain.length; i++) {
+    for (let i = 0; i < candidateChain.length && attempts.length < attemptLimit; i++) {
       if (activeRun.isCancelled()) {
         lastAttempt = { ok: false, route: candidateChain[i], state: 'cancelled', errorCategory: 'cancelled', durationMs: 0, content: '' };
         break;
       }
       const routeId = candidateChain[i];
+      const meta = config.models.find((m) => m.id === routeId);
+      const channel = meta?.channel || detectChannelForRoute(routeId);
+      if (blockedChannels.has(channel)) continue;
       // P1: Re-verify live config & Drain state before EVERY attempt (including i === 0 after async quota fetch)
       if (fs.existsSync(configPath)) {
         const liveCfg = loadConfig(configPath);
@@ -649,25 +685,30 @@ export async function runUnifiedDispatch({
           if (!liveAct.active) continue;
         }
       }
+      const index = attempts.length + 1;
       activeRun.update({
         channel: detectChannelForRoute(routeId),
         route: routeId,
         model: routeId.replace(/^(?:codex|codebuddy|our-free-model)\//, ''),
-        attemptIndex: i + 1,
-        totalCandidates: candidateChain.length,
-        phase: i === 0 ? '执行中' : `自动接力 #${i + 1}`,
+        attemptIndex: index,
+        totalCandidates: attemptLimit,
+        phase: index === 1 ? '执行中' : `自动接力 #${index}`,
       });
 
-      const attemptDir = path.join(finalOutDir, `attempt-${i + 1}`);
+      const attemptDir = path.join(finalOutDir, `attempt-${index}`);
       const codex = routeId.startsWith('codex/');
+      const textOnly = mode === 'ro' && !codex;
+      const promptText = textOnly ? withTextOnlyNotice(redaction.text) : redaction.text;
+      const taskFilePath = textOnly ? path.join(finalOutDir, 'task-text.md') : materializedTaskPath;
+      if (textOnly) fs.writeFileSync(taskFilePath, `${promptText}\n`, 'utf8');
       const beforeScope = mode === 'rw' ? snapshotScopedFiles(scope, cwd) : null;
-      const beforeDir = mode === 'rw' ? snapshotDirectoryState(cwd) : null;
+      const beforeDir = mode === 'rw' ? snapshotDirectoryState(cwd, 1200, attemptDir) : null;
       let res;
       try {
         res = await executor({
           routeId,
-          taskFilePath: materializedTaskPath,
-          promptText: redaction.text,
+          taskFilePath,
+          promptText,
           attemptDir,
           mode,
           scope,
@@ -683,10 +724,9 @@ export async function runUnifiedDispatch({
         });
       } catch (error) {
         if (runnerOverride) throw error;
-        res = { ok: false, state: 'failed', errorCategory: 'execution-error', writeChangeStatus: 'unknown' };
+        res = { ok: false, state: 'failed', errorCategory: 'execution-error', errorMessage: error.message, writeChangeStatus: 'unknown' };
       }
 
-      const meta = config.models.find((m) => m.id === routeId);
       res = { ...res, route: routeId, channel: meta?.channel || res.channel || detectChannelForRoute(routeId) };
       if (codex && res.state === 'completed' && !res.content?.trim()) {
         res.ok = false;
@@ -694,7 +734,7 @@ export async function runUnifiedDispatch({
       }
       if (mode === 'rw') {
         const afterScope = snapshotScopedFiles(scope, cwd);
-        const afterDir = snapshotDirectoryState(cwd);
+        const afterDir = snapshotDirectoryState(cwd, 1200, attemptDir);
         const assessment = assessWriteChanges({ beforeScope, afterScope, beforeDir, afterDir });
         const touched = [...new Set([...assessment.touchedFiles, ...(res.touchedFiles || [])])];
         const uncertain = assessment.status !== 'unchanged' || (res.writeChangeStatus != null && res.writeChangeStatus !== 'unchanged')
@@ -709,19 +749,14 @@ export async function runUnifiedDispatch({
       if (
         codex &&
         !res.ok &&
-        (res.relayBlocked ||
-          (res.threadId &&
-            (res.firstOutputMs != null ||
-              res.firstEventMs != null ||
-              (res.outputTokens || 0) > 0 ||
-              (res.realUsage?.totalTokens || 0) > 0)))
+        (res.relayBlocked || hasCodexProgress(res))
       ) {
         partialReason = [partialReason, 'Codex 已开始执行，已阻止从头重跑'].filter(Boolean).join('，');
       }
       if (partialReason) res.state = 'partial';
       lastAttempt = res;
       attempts.push({
-        index: i + 1,
+        index,
         route: routeId,
         model: res.model || routeId,
         channel: res.channel,
@@ -740,6 +775,7 @@ export async function runUnifiedDispatch({
         state: res.state || (res.ok ? 'completed' : 'failed'),
         ok: Boolean(res.ok),
         errorCategory: res.errorCategory || null,
+        errorMessage: res.errorMessage ? redactText(String(res.errorMessage)).text.slice(0, 400) : undefined,
         durationMs: res.durationMs || 0,
         firstOutputMs: res.firstOutputMs ?? null,
         graceExtended: Boolean(res.graceExtended),
@@ -749,6 +785,7 @@ export async function runUnifiedDispatch({
         winner = res;
         break;
       }
+      if (res.errorCategory === 'preflight-error') blockedChannels.add(channel);
       if (res.state === 'cancelled' || res.errorCategory === 'cancelled') {
         break;
       }
@@ -780,8 +817,9 @@ export async function runUnifiedDispatch({
   const fallbackCount = Math.max(0, attempts.length - 1);
   const summaryLine = winner
     ? finalContent.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 2).join(' ')
-    : partialReason || `执行未完成（${lastAttempt?.errorCategory || lastAttempt?.state || 'unknown'}），已尝试 ${attempts.length} 次`;
-  const risks = [];
+    : [partialReason || `执行未完成（${lastAttempt?.errorCategory || lastAttempt?.state || 'unknown'}），已尝试 ${attempts.length} 次`,
+      attempts.at(-1)?.errorMessage].filter(Boolean).join('，');
+  const risks = attempts.filter((a) => !a.ok && a.errorMessage).map((a) => `${a.route}：${a.errorMessage}`);
   if (resumeCtx) {
     risks.push(
       resumeCtx.isCodexNative

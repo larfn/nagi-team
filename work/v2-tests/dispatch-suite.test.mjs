@@ -6,6 +6,7 @@ import path from 'node:path';
 import { once } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 const pluginScripts = path.join(
   process.env.NAGI_TEST_PLUGIN_DIR ||
@@ -16,6 +17,252 @@ const pluginScripts = path.join(
 const resilience = await import(`file:///${path.join(pluginScripts, 'lib', 'resilience.mjs').replaceAll('\\', '/')}`);
 const ofm = await import(`file:///${path.join(pluginScripts, 'ofm-dispatch.mjs').replaceAll('\\', '/')}`);
 const codexMod = await import(`file:///${path.join(pluginScripts, 'codex-dispatch.mjs').replaceAll('\\', '/')}`);
+const { runUnifiedDispatch } = await import(pathToFileURL(path.join(pluginScripts, 'nagi-dispatch.mjs')));
+const { smartSlicePrompt } = await import(pathToFileURL(path.join(pluginScripts, 'lib/context-slicer.mjs')));
+const { createDefaultConfig } = await import(pathToFileURL(path.join(pluginScripts, 'lib/config-store.mjs')));
+
+function isolatedDispatch(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nagi-dispatch-test-'));
+  const cwd = path.join(root, 'project');
+  fs.mkdirSync(cwd);
+  const configPath = path.join(root, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify(createDefaultConfig()));
+  const previous = new Map();
+  function setEnv(name, value) {
+    if (!previous.has(name)) previous.set(name, process.env[name]);
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  setEnv('USERPROFILE', root);
+  setEnv('NAGI_PARENT_RUN_ID', undefined);
+  t.after(() => {
+    for (const [name, value] of previous) setEnv(name, value);
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const run = (options) => runUnifiedDispatch({
+    prompt: '分析这段代码', taskType: 'standard-code', force: true, cwd, configPath,
+    runtimeDir: path.join(root, 'runtime'), healthPath: path.join(root, 'health.json'),
+    teamMdPath: path.join(root, 'team.md'), ledgerPath: path.join(root, 'ledger.json'), ...options,
+  });
+  return { run, root, cwd, setEnv };
+}
+
+test('Windows Codex resolution prefers explicit config, WindowsApps, then PATH exe over cmd and extensionless shims',
+  { skip: process.platform !== 'win32' }, (t) => {
+    const { root, setEnv } = isolatedDispatch(t);
+    const put = (rel, data = '') => {
+      const file = path.join(root, rel);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, data);
+      return file;
+    };
+    const cmd = put('npm/codex.cmd');
+    put('npm/codex');
+    const native = put('native/codex.exe');
+    const older = put('WindowsApps/OpenAI.Codex_26.900.1.0_x64__test/app/resources/codex.exe');
+    const desktop = put('WindowsApps/OpenAI.Codex_26.1209.5187.0_x64__test/app/resources/codex.exe');
+    const newerBuild = put('WindowsApps/OpenAI.Codex_26.1209.5187.10_x64__test/app/resources/codex.exe');
+    const configured = put('custom/codex.exe');
+    const config = put('.codex/config.toml', `  # CODEX_CLI_PATH = '${older}'\n  CODEX_CLI_PATH = '${configured}'`);
+    setEnv('NAGI_CODEX_BIN', undefined);
+    setEnv('ProgramFiles', root);
+    setEnv('PATH', [path.dirname(cmd), path.dirname(native), path.join(process.env.SystemRoot, 'System32')].join(';'));
+    assert.equal(resilience.findCodexBinary(), configured);
+    fs.writeFileSync(config, `# CODEX_CLI_PATH = '${configured}'`);
+    assert.equal(resilience.findCodexBinary(), newerBuild);
+    fs.unlinkSync(newerBuild);
+    assert.equal(resilience.findCodexBinary(), desktop);
+    fs.unlinkSync(desktop);
+    assert.equal(resilience.findCodexBinary(), older);
+    fs.unlinkSync(older);
+    assert.equal(resilience.findCodexBinary().toLowerCase(), native.toLowerCase());
+    fs.unlinkSync(native);
+    assert.equal(resilience.findCodexBinary().toLowerCase(), cmd.toLowerCase());
+    setEnv('NAGI_CODEX_BIN', configured);
+    assert.equal(resilience.findCodexBinary(), configured);
+    assert.equal(resilience.findCodexBinary(cmd), cmd);
+  });
+
+function installMockCodeBuddy(root, body) {
+  const pkg = path.join(root, '.agents/nagi-team-runtime/codebuddy/node_modules/@tencent-ai/codebuddy-code');
+  fs.mkdirSync(pkg, { recursive: true });
+  fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ bin: 'mock.cjs' }));
+  fs.writeFileSync(path.join(pkg, 'mock.cjs'), body);
+  return pkg;
+}
+
+test('unified rw selects staged isolation only for two real directories with no explicit scope', async (t) => {
+  const { root, cwd, run } = isolatedDispatch(t);
+  installMockCodeBuddy(root, `
+    const { spawnSync } = require('node:child_process');
+    const fs = require('node:fs');
+    const args = process.argv.slice(2);
+    const settings = JSON.parse(fs.readFileSync(args[args.indexOf('--settings') + 1]));
+    const command = settings.hooks.PreToolUse[0].hooks[0].command;
+    const hook = command.split('"')[3];
+    const check = (tool_name, file_path) => {
+      const input = JSON.stringify({ cwd: process.cwd(), tool_name, tool_input: { file_path } });
+      const res = spawnSync(process.execPath, [hook], { encoding: 'utf8', input });
+      return JSON.parse(res.stdout).hookSpecificOutput.permissionDecision;
+    };
+    const decisions = [
+      check('Read', 'input/source.txt'), check('Edit', 'input/source.txt'),
+      check('Write', 'output/new.txt'), check('Write', 'other.txt'),
+    ];
+    console.log(JSON.stringify({ type: 'result', result: decisions.join(',') }));
+  `);
+  fs.mkdirSync(path.join(cwd, 'input'));
+  fs.writeFileSync(path.join(cwd, 'input/source.txt'), 'source');
+  const check = async (scope, expected) => {
+    const r = await run({ mode: 'rw', routes: ['codebuddy/hy4flash-free'], scope });
+    assert.equal(r.ok, true, r.ticketMarkdown);
+    assert.equal(r.content, expected);
+  };
+  await check([], 'allow,allow,allow,allow');
+  fs.mkdirSync(path.join(cwd, 'output'));
+  await check([], 'allow,deny,allow,deny');
+  await check(['other.txt'], 'allow,deny,deny,allow');
+  fs.renameSync(path.join(cwd, 'output'), path.join(cwd, 'target'));
+  fs.symlinkSync(path.join(cwd, 'target'), path.join(cwd, 'output'), 'junction');
+  await check([], 'allow,allow,deny,allow');
+});
+
+test('unified rw passes every scope to a CodeBuddy process in a normal project', async (t) => {
+  const { root, cwd, run } = isolatedDispatch(t);
+  installMockCodeBuddy(root, `
+    const fs = require('node:fs');
+    const assert = require('node:assert/strict');
+    const prompt = fs.readFileSync(0, 'utf8');
+    assert.doesNotMatch(prompt, /没有任何文件或终端工具/);
+    assert.equal(process.env.NAGI_CODEBUDDY_POLICY_MODE, 'workspace-rw');
+    assert.deepEqual(JSON.parse(process.env.NAGI_CODEBUDDY_ALLOW_SCOPES), ['src', 'a.txt']);
+    fs.writeFileSync('a.txt', 'done');
+    console.log(JSON.stringify({type:'result',result:'ok'}));
+  `);
+  fs.mkdirSync(path.join(cwd, 'src'));
+  const r = await run({ mode: 'rw', scope: ['src', 'a.txt'], routes: ['codebuddy/hy4flash-free'] });
+  assert.equal(r.ok, true, r.ticketMarkdown);
+  assert.equal(r.attempts[0].writeChangeStatus, 'changed');
+  assert.equal(fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8'), 'done');
+});
+
+test('missing runtime surfaces actionable stderr once, including summary and risks', async (t) => {
+  const { run } = isolatedDispatch(t);
+  const r = await run({ routes: ['codebuddy/hy4flash-free', 'codebuddy/hy4flash'] });
+  assert.equal(r.ok, false);
+  assert.equal(r.attempts.length, 1);
+  assert.equal(r.attempts[0].errorCategory, 'preflight-error');
+  for (const s of [r.attempts[0].errorMessage, r.ticket.summary, r.ticket.risks]) assert.match(s, /ENOENT.*package\.json/);
+});
+
+test('broken CodeBuddy package metadata and loader failures skip the remaining channel', async (t) => {
+  const { root, run } = isolatedDispatch(t);
+  const pkg = installMockCodeBuddy(root, "console.error(\"Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'missing'\"); process.exitCode = 1;");
+  const routes = ['codebuddy/hy4flash-free', 'codebuddy/hy4flash', 'codebuddy/minimax-m4'];
+  for (const [manifest, reason] of [
+    ['{bad json', /package\.json.*SyntaxError/],
+    ['{}', /package\.json.*bin/],
+    ['{"bin":{"codebuddy":" "}}', /package\.json.*bin/],
+    ['{"bin":"mock.cjs"}', /Cannot find package/],
+  ]) {
+    fs.writeFileSync(path.join(pkg, 'package.json'), manifest);
+    const r = await run({ routes });
+    assert.equal(r.ok, false);
+    assert.equal(r.attempts.length, 1);
+    assert.equal(r.attempts[0].errorCategory, 'preflight-error');
+    assert.match(r.attempts[0].errorMessage, reason);
+  }
+});
+
+test('preflight skips the failed channel only, ro instructions follow text-only routes across relays', async (t) => {
+  const { run } = isolatedDispatch(t);
+  const routes = ['codebuddy/hy4flash-free', 'codebuddy/hy4flash', 'our-free-model/meta/muse-ember-1.1:free', 'codex/gpt-6.2-sol'];
+  const seen = [];
+  const r = await run({ routes, maxRelays: 3, runnerOverride: async ({ routeId, promptText, taskFilePath }) => {
+    seen.push(routeId);
+    assert.equal(fs.readFileSync(taskFilePath, 'utf8').trim(), promptText.trim());
+    if (routeId.startsWith('codex/')) {
+      assert.doesNotMatch(promptText, /纯文本模式/);
+      return { ok: true, state: 'completed', content: 'ok' };
+    }
+    assert.match(promptText, /纯文本模式.*Read.*Glob.*Bash.*伪工具调用/);
+    return { ok: false, errorCategory: 'preflight-error', errorMessage: '环境不可用' };
+  } });
+  assert.equal(r.ok, true);
+  assert.deepEqual(seen, [routes[0], routes[2], routes[3]]);
+  assert.match(r.ticket.risks, /环境不可用/);
+  assert.match(smartSlicePrompt('长'.repeat(10000), 2000).text, /不要调用工具补读/);
+});
+
+test('Codex catalog rejection after turn start relays, but actual output or tool progress still blocks replay', async (t) => {
+  const { root, run, setEnv } = isolatedDispatch(t);
+  const script = path.join(root, 'catalog.cjs');
+  fs.writeFileSync(script, `
+    const args = process.argv.slice(2);
+    const model = args[args.indexOf('-m') + 1];
+    const send = (type, data={}) => console.log(JSON.stringify({type,...data}));
+    if (!process.env.TEST_NO_THREAD) send('thread.started', {thread_id:'mock-catalog-' + process.pid});
+    send('turn.started');
+    if (model === 'gpt-6.2-sol') {
+      send('item.completed', {item:{type:'agent_message',text:'relay succeeded'}});
+      send('turn.completed');
+    } else {
+      send('item.started', {item:{type:process.env.TEST_ITEM || 'agent_message'}});
+      if (process.env.TEST_TEXT) send('item.completed', {item:{type:'agent_message',text:process.env.TEST_TEXT}});
+      const usage = {output_tokens: Number(process.env.TEST_TOKENS || 0)};
+      send('turn.failed', {usage, error:{code:process.env.TEST_CODE, message:'catalog rejection'}});
+      process.exitCode = 1;
+    }
+  `);
+  const cmd = path.join(root, 'catalog.cmd');
+  fs.writeFileSync(cmd, `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`);
+  setEnv('NAGI_CODEX_BIN', cmd);
+  const models = ['gpt-6.3-astra', 'gpt-6.2-sol'];
+  const routes = models.map((m) => 'codex/' + m);
+  setEnv('TEST_CODE', 'model_not_found');
+  const native = await codexMod.dispatchCodex({ codexBin: cmd, models, prompt: 'test', outDir: root,
+    healthPath: path.join(root, 'native-health.json'), totalMs: 5000 });
+  assert.equal(native.attemptCount, 2);
+  assert.equal(native.final.content, 'relay succeeded');
+  setEnv('TEST_CODE', 'model_not_in_accessible_catalog');
+  const r = await run({ routes });
+  assert.equal(r.ok, true, r.ticketMarkdown);
+  assert.equal(r.attempts[0].errorCategory, 'model-not-found');
+  assert.equal(r.attempts[0].relayBlocked, null);
+  assert.equal(r.attempts[1].route, routes[1]);
+  setEnv('TEST_ITEM', 'command_execution');
+  const blocked = await run({ routes });
+  assert.equal(blocked.attempts.length, 1);
+  assert.equal(blocked.attempts[0].relayBlocked, 'progress-made-resume-instead');
+  const setup = { threadId: 'x', turnStartedMs: 1, firstEventMs: 2, errorCategory: 'model_not_found', realUsage: { totalTokens: 30 } };
+  assert.equal(resilience.hasCodexProgress(setup), false);
+  assert.equal(resilience.hasCodexProgress(setup, 'partial answer'), true);
+  assert.equal(resilience.hasCodexProgress({ ...setup, outputTokens: 3 }), true);
+  setEnv('TEST_NO_THREAD', '1');
+  setEnv('TEST_CODE', 'model_not_found');
+  // Each failure must reach the primary model regardless of earlier cooldowns.
+  const freshRun = (name) => run({
+    routes, runtimeDir: path.join(root, name), healthPath: path.join(root, name, 'health.json'),
+  });
+  for (const [key, value] of [['TEST_ITEM', 'command_execution'], ['TEST_TEXT', 'partial answer'], ['TEST_TOKENS', '3']]) {
+    setEnv(key, value);
+    const guarded = await freshRun(key);
+    assert.equal(guarded.attempts.length, 1, key);
+    assert.equal(guarded.attempts[0].route, routes[0]);
+    assert.equal(guarded.attempts[0].threadId, null);
+    assert.equal(guarded.attempts[0].relayBlocked, 'progress-made-resume-instead', key);
+    setEnv(key, undefined);
+  }
+  const empty = await freshRun('no-progress');
+  assert.equal(empty.ok, true, empty.ticketMarkdown);
+  assert.equal(empty.attempts.length, 2);
+  assert.equal(empty.attempts[0].relayBlocked, null);
+  const noThread = { ...setup, threadId: null };
+  assert.equal(resilience.hasCodexProgress(noThread), false);
+  assert.equal(resilience.hasCodexProgress(noThread, 'partial answer'), true);
+  assert.equal(resilience.hasCodexProgress({ ...noThread, hasOutputOrTool: true }), true);
+  assert.equal(resilience.hasCodexProgress({ ...noThread, realUsage: { outputTokens: 1 } }), true);
+});
 
 test('OFM allowlist keeps strictly the 26 confirmed usable routes and excludes failed/unverified models', () => {
   assert.equal(ofm.CONFIRMED_KILO_IDS.length, 11);

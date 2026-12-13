@@ -71,7 +71,7 @@ const state = {
   drag: null,
 };
 
-const app = new App({ name: 'Nagi Team Control Panel', version: '2.4.0' }, {});
+const app = new App({ name: 'Nagi Team Control Panel', version: '2.4.1' }, {});
 let toastTimer = null;
 
 function isCompactView() {

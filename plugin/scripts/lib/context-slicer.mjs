@@ -105,7 +105,7 @@ export function smartSlicePrompt(text, targetChars = 24000) {
   const metrics = estimatePromptMetrics(s);
   const banner = [
     '',
-    `<!-- [Nagi Context Slicer] 原输入共 ${metrics.chars} 字符（约 ${metrics.estimatedTokens} tokens），已为轻量模型保留首尾关键指令并省略中间 ${omittedChars} 字符。 -->`,
+    `<!-- [Nagi Context Slicer] 原输入共 ${metrics.chars} 字符（约 ${metrics.estimatedTokens} tokens），已为轻量模型保留首尾关键指令并省略中间 ${omittedChars} 字符。不要调用工具补读省略内容，请根据现有上下文作答。 -->`,
     outlineLines.length > 0 ? `<!-- 省略区间结构提纲：\n${outlineLines.join('\n')}\n-->` : '',
     '',
   ]

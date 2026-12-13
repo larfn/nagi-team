@@ -24,6 +24,20 @@ export function parseRetryAfterMs(raw, nowMs = Date.now()) {
   return undefined;
 }
 
+export function isCodexCatalogError(message) {
+  return /\bmodel(?:_not_in_accessible_catalog|_not_found|-not-found)\b/i.test(message);
+}
+
+// Both the native fallback chain and the unified dispatcher must agree about
+// replaying a rejected turn. Setup events and input billing alone aren't output.
+export function hasCodexProgress(attempt, content = attempt.content) {
+  if (content?.trim() || attempt.hasOutputOrTool || attempt.usage?.output_tokens > 0 ||
+      attempt.outputTokens > 0 || attempt.realUsage?.outputTokens > 0) return true;
+  if (!attempt.threadId) return false;
+  if (isCodexCatalogError(attempt.errorCategory) || isCodexCatalogError(attempt.errorMessage)) return false;
+  return attempt.firstEventMs != null || attempt.firstOutputMs != null || attempt.realUsage?.totalTokens > 0;
+}
+
 export function classifyFailure({
   http,
   upstreamHttp,
@@ -235,7 +249,7 @@ export function orderRoutesByHealth(routes, state, { ignoreCooldown = false, now
 }
 
 export function killProcessTree(pid, child) {
-  if (!pid) return true;
+  if (!Number.isInteger(pid) || pid <= 0) return true;
   if (process.platform === 'win32') {
     const taskkill = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe');
     const res = spawnSync(taskkill, ['/PID', String(pid), '/T', '/F'], {
@@ -253,7 +267,9 @@ export function killProcessTree(pid, child) {
     }
   }
   try {
-    return Boolean(child?.kill?.('SIGKILL'));
+    // Tracker-initiated cancellation has only the PID. taskkill can be unavailable
+    // in restricted Windows sessions even when we can still stop our own child.
+    return child ? child.kill('SIGKILL') : process.kill(pid, 'SIGKILL');
   } catch {
     return false;
   }
@@ -267,36 +283,51 @@ export function findCodexBinary(explicitPath) {
   if (process.env.NAGI_CODEX_BIN && fs.existsSync(process.env.NAGI_CODEX_BIN)) {
     return process.env.NAGI_CODEX_BIN;
   }
-  // 1. Check PATH via where.exe / which
-  const locator = process.platform === 'win32' ? 'where.exe' : 'which';
-  const found = spawnSync(locator, ['codex'], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
-  if (found.status === 0 && found.stdout) {
-    const first = found.stdout.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
-    if (first && fs.existsSync(first)) return first;
-  }
-  // 2. Check Windows Store OpenAI.Codex package directory
+  // 1. On Windows, prefer Codex Desktop's native codex.exe (CODEX_CLI_PATH / WindowsApps)
+  // over potentially stale npm .cmd shims in PATH.
   if (process.platform === 'win32') {
+    const configPath = path.join(process.env.USERPROFILE || os.homedir(), '.codex', 'config.toml');
+    try {
+      const text = fs.readFileSync(configPath, 'utf8');
+      const match = /^\s*CODEX_CLI_PATH[ \t]*=[ \t]*['"]([^'"\r\n]+)['"]/m.exec(text);
+      if (match?.[1] && fs.existsSync(match[1])) return match[1];
+    } catch {
+      // Ignore missing config.
+    }
     const winApps = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'WindowsApps');
     try {
-      const dirs = fs.readdirSync(winApps)
-        .filter((name) => /^OpenAI\.Codex_/i.test(name))
-        .sort()
-        .reverse();
-      for (const dir of dirs) {
+      const dirs = [];
+      for (const dir of fs.readdirSync(winApps)) {
+        const match = /^OpenAI\.Codex_(\d+(?:\.\d+){0,3})(?:_|$)/i.exec(dir);
+        if (match) dirs.push({ dir, version: match[1].split('.').map(Number) });
+      }
+      dirs.sort((a, b) => {
+        for (let i = 0; i < 4; i++) {
+          const diff = (b.version[i] ?? 0) - (a.version[i] ?? 0);
+          if (diff) return diff;
+        }
+        return 0;
+      });
+      for (const { dir } of dirs) {
         const candidate = path.join(winApps, dir, 'app', 'resources', 'codex.exe');
         if (fs.existsSync(candidate)) return candidate;
       }
     } catch {
       // WindowsApps may not be listable under restricted accounts; fall through.
     }
-    // 3. Check ~/.codex/config.toml CODEX_CLI_PATH hint
-    const configPath = path.join(process.env.USERPROFILE || os.homedir(), '.codex', 'config.toml');
-    try {
-      const text = fs.readFileSync(configPath, 'utf8');
-      const match = /CODEX_CLI_PATH\s*=\s*['"]([^'"]+)['"]/.exec(text);
-      if (match?.[1] && fs.existsSync(match[1])) return match[1];
-    } catch {
-      // Ignore missing config.
+  }
+  // 2. Check PATH via where.exe / which
+  const locator = process.platform === 'win32' ? 'where.exe' : 'which';
+  const found = spawnSync(locator, ['codex'], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
+  if (found.status === 0 && found.stdout) {
+    const candidates = found.stdout.split(/\r?\n/).map((s) => s.trim()).filter((p) => p && fs.existsSync(p));
+    if (process.platform === 'win32') {
+      const preferred =
+        candidates.find((p) => /\.exe$/i.test(p)) ||
+        candidates.find((p) => /\.(cmd|bat)$/i.test(p));
+      if (preferred) return preferred;
+    } else if (candidates[0]) {
+      return candidates[0];
     }
   }
   throw new Error('未找到 Codex CLI（可通过 --codex-bin 或 NAGI_CODEX_BIN 指定路径）');
