@@ -1,4 +1,4 @@
-# Nagi Team 多 Agent 协作规则（Antigravity 主控 · v2.4.0）
+# Nagi Team 多 Agent 协作规则（Antigravity 主控 · v2.5.0）
 
 > **当前模式**：🟢 **已开启 · 默认自动协同**（预算：全渠道） — **无需用户口头要求**，只要满足下方 A 档任务特征，默认直接调用 `nagi_dispatch` 派发子代理！
 

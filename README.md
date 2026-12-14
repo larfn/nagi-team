@@ -1,4 +1,4 @@
-# Nagi Team · Antigravity 多 Agent 协作插件（v2.4.0）
+# Nagi Team · Antigravity 多 Agent 协作插件（v2.5.0）
 
 基于 [nagi-studio/skills](https://github.com/nagi-studio/skills) 深度本地化重构的多 Agent 协同工作流与原生控制中心。以 **Antigravity** 为默认主控 Agent，通过原生 MCP 工具与全渠道流式容错内核，统一调度 **Codex CLI**、**CodeBuddy CLI** 与 **DSH Our Free Model（26 条实测白名单）** 三路共 **45 个子模型**，并在 Antigravity 面板与 Windows 桌面提供常驻可视化监控。
 
@@ -61,7 +61,7 @@
 ```mermaid
 flowchart LR
   User["用户"] --> AGY["Antigravity 主控 Agent\n(rules/AGENTS.md 自动分流)"]
-  AGY <--> MCP["Nagi Team MCP Server (v2.4.0)\n6 主控入口 + 4 面板网关（共 10 工具）"]
+  AGY <--> MCP["Nagi Team MCP Server (v2.5.0)\n6 主控入口 + 4 面板网关（共 10 工具）"]
   MCP <--> Panel["双模控制中心 UI\n(左侧全页 / 右侧精简栏)"]
   HUD["Windows 桌面悬浮窗\n(nagi-hud.ps1 + hud-toggle.mjs)"] <--> Cfg
   MCP <--> Cfg["~/.agents/team-config.json\n(带 revision 锁的唯一配置源)"]
@@ -147,15 +147,15 @@ flowchart LR
   - 「对两个方案跑一次 Arena 多模型擂台对比」
 
 ### 3. 一键安装与自动化打包发布
-- **便携包一键安装（Windows PowerShell）**：解压 `dist/nagi-team-v2.4.0.zip` 后运行：
+- **便携包一键安装（Windows PowerShell）**：解压 `dist/nagi-team-v2.5.0.zip` 后运行：
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\install.ps1
   ```
   自动检查在途子任务保护、安装依赖、保留或初始化配置并尝试触发 Antigravity MCP 热加载。
 - **工作区自动化发布流水线**：在工作区根目录直接运行：
   ```powershell
-  npm run verify     # 版本一致检查 + UI 构建 + 26 脚本语法检查 + 8 套 50 项测试
-  npm run release    # 全部门禁通过后自动生成 dist/nagi-team-v2.4.0.zip 与 SHA256SUMS.txt
+  npm run verify     # 版本一致检查 + UI 构建 + 27 脚本语法检查 + 15 套 99 项测试
+  npm run release    # 全部门禁通过后自动生成 dist/nagi-team-v2.5.0.zip 与 SHA256SUMS.txt
   ```
 - 修改插件 MCP 服务端代码后，请在 Antigravity 中刷新/重载 `nagi-team` MCP 服务器使其生效。
 
@@ -267,7 +267,8 @@ npm run release
 - **v2.2.0**：新增多场景预设、配置导入导出、隐私自动脱敏、上下文切片、OFM 上游扫描、会话避坑、自动路由学习与多模型 Arena 擂台。
 - **v2.3.0**：重构双模自适应 UI（宽屏全页 / 窄侧边栏精简视图）、推出 Windows WPF 常驻悬浮窗（HUD）、新增零开销原生 MCP 派单（`nagi_dispatch`）、ROI 门控、软超时宽限复核、Drain 优雅停机与固定 `Nagi Ticket v1` 工单。
 - **v2.3.1 ~ v2.3.2**：全渠道升级流式心跳缓解超时误杀；接入本机 Codex 模型自动同步（发现 `gpt-6.3-astra`）；新增「猫骑龙模式」与默认自动协同；上线 Codex 高端保护策略（`high` + 关 Fast + 进展后防重跑）与诚实净 ROI / 超时浪费账本；完成三轮 Codex 独立深度审计与全量并发锁/配置防回弹/协议边界加固。
-- **v2.4.0**：新增拓扑依赖批处理派单 **`nagi_dispatch_batch`**（支持并发拓扑调度、自动/模板上游注入、失败短路、`rw` 双向目录冲突串行、取消传播、Drain 感知与 **`dryRun: true` 只读预演**）；MCP 工具从 31 个瘦身收敛为 **10 个**（6 主控可见 + 4 个带 `panelToken` 鉴权的面板网关）；升级 Codex 高思考超时窗口（`120/300/900/5` + 进程树活跃探测）并新增 **`resumeFromRunId` / 面板一键断点续跑**；增加启动时轻量级僵尸锁与历史 `runs/` 自动清理；重构 **分渠道独立计费与去水分净省 AG（估算）模型**（Codex 缓存 10% 折算、AG 净省与子代理损耗解耦、UI/HUD/工单全链路统一分栏展示）；补齐工作区 `npm run verify` / `npm run release` 自动化门禁、事务回滚安装器与打包流水线（8 套共 50 项测试通过）。
+- **v2.4.0 ~ v2.4.1**：新增拓扑依赖批处理派单 **`nagi_dispatch_batch`**（含 `dryRun: true` 只读预演）、10 工具收敛网关与 `panelToken` 鉴权、Codex 高思考超时窗口升级（`120/300/900/5`）与 `resumeFromRunId` 一键断点续跑、启动时轻量清理、分渠道独立计费与去水分净省 AG（估算）模型，以及 CodeBuddy 流式空闲/轮次上限加固。
+- **v2.5.0**：上线 **Codex 外部调用 `fs.watch` 实时同步**（8KB 尾读 + 跨日延续 + HUD 联动）、**CodeBuddy 余额锚点校准**（持久化增量扣减防回涨）与 **CodeBuddy 双账号槽位隔离托管/402/429 自动无感轮换**；前端拆分 4 大独立组件并升级为 **驾驶舱 ROI 能量条 + 地铁信号灯轨道路由 + 45 模型状态点阵 + 实时 DAG 拓扑流光图 + WPF 迷你药丸与 5 场景主题换肤**；通过 15 套共 99 项自动化测试门禁。
 
 ---
 

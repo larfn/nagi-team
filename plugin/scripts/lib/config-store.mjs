@@ -6,6 +6,7 @@ import { createDefaultRedactionPolicy } from './redactor.mjs';
 import { createDefaultContextPolicy } from './context-slicer.mjs';
 import { createDefaultEnvelopePolicy } from './task-envelope.mjs';
 import { withJsonFileLock } from './resilience.mjs';
+import { isFreeApiRoute, normalizeFreeApiProviders } from './openai-compat-dispatch.mjs';
 import {
   createDefaultRoutingPolicy,
   matchTaskRouteHint,
@@ -52,6 +53,22 @@ export function createDefaultQuotaPolicy() {
   };
 }
 
+export function normalizeQuotaPolicy(raw) {
+  const def = createDefaultQuotaPolicy();
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const nonNegNum = (v, fallback, max = Infinity) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? Math.min(max, n) : fallback;
+  };
+  return {
+    enabled: typeof src.enabled === 'boolean' ? src.enabled : def.enabled,
+    dailyCreditsCap: nonNegNum(src.dailyCreditsCap, def.dailyCreditsCap),
+    weeklyCreditsCap: nonNegNum(src.weeklyCreditsCap, def.weeklyCreditsCap),
+    codexMinRemainingPct: nonNegNum(src.codexMinRemainingPct, def.codexMinRemainingPct, 100),
+    downgradeTarget: src.downgradeTarget === 'low-cost' ? 'low-cost' : 'free-only',
+  };
+}
+
 export function createDefaultCodexPolicy() {
   return {
     reasoningEffort: 'high', // 'low' | 'medium' | 'high' | 'xhigh' | 'max'
@@ -63,6 +80,45 @@ export function createDefaultCodexPolicy() {
     strictNoRepeatOnProgress: true,
     dedupeWindowSec: 60,
   };
+}
+
+const freeApiChannel = {
+  id: 'free-api', label: '第三方免费 API（直连）', enabled: true,
+  billing: '第三方免费 API（按环境变量 Key 启用）',
+  description: '仅文本，使用各服务商的 HTTPS 接口',
+};
+
+function freeApiModel(provider) {
+  const id = 'free-api/' + provider.id + '/' + provider.modelId;
+  const free = isFreeApiRoute(id);
+  return {
+    id, channel: 'free-api',
+    modelId: provider.modelId, label: provider.label + ' · ' + provider.modelId,
+    enabled: true, free, multiplier: free ? 0 : null,
+    costTag: free ? '免费·直连' : '第三方API·费用自理', tags: free ? ['免费', '文本'] : ['文本'],
+  };
+}
+
+function normalizeFreeApiConfig(config) {
+  const providers = normalizeFreeApiProviders(config.freeApiProviders);
+  const models = config.models || [];
+  const next = models.filter(m => m.channel !== 'free-api' && !m.id?.startsWith('free-api/'));
+  for (const provider of providers) {
+    if (!provider.enabled) continue;
+    const model = freeApiModel(provider);
+    model.enabled = models.find(m => m.id === model.id)?.enabled !== false;
+    next.push(model);
+  }
+  return {
+    ...config, freeApiProviders: providers, models: next,
+    channels: { ...config.channels, 'free-api': { ...freeApiChannel, enabled: config.channels?.['free-api']?.enabled !== false } },
+  };
+}
+
+function omitApiKey(key, value) {
+  if (key === 'apiKey' || key === 'apiKeyFile') return undefined;
+  if (key === 'freeApiProviders') return normalizeFreeApiProviders(value);
+  return value;
 }
 
 export function createDefaultConfig() {
@@ -81,7 +137,9 @@ export function createDefaultConfig() {
     envelopePolicy: createDefaultEnvelopePolicy(),
     routingPolicy: createDefaultRoutingPolicy(),
     updatedAt: new Date().toISOString(),
+    freeApiProviders: normalizeFreeApiProviders(),
     channels: {
+      'free-api': { ...freeApiChannel },
       codex: {
         id: 'codex',
         label: 'Codex CLI',
@@ -323,7 +381,7 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH) {
   if (exists) {
     try {
       const raw = fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '');
-      const parsed = JSON.parse(raw);
+      const parsed = JSON.parse(raw, omitApiKey);
       if (parsed && typeof parsed === 'object' && Array.isArray(parsed.models) && Array.isArray(parsed.tasks)) {
         // Backfill v2.2/v2.3 fields seamlessly for existing configs.
         if (typeof parsed.revision !== 'number') parsed.revision = 1;
@@ -358,7 +416,7 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH) {
           ...t,
           routeHints: normalizeRouteHints(t.routeHints, t.id),
         }));
-        return parsed;
+        return normalizeFreeApiConfig(parsed);
       }
     } catch (err) {
       // P0-02: NEVER silently overwrite an existing corrupt config back to enabled=true!
@@ -488,7 +546,12 @@ export function isModelActive(config, modelId, overrides = {}) {
   if (overrides.enabled === undefined && config?.draining) {
     return { active: false, reason: '优雅停机中（等待当前任务结束）' };
   }
-  const model = config.models?.find((m) => m.id === modelId);
+  let model = config.models?.find((m) => m.id === modelId);
+  if (modelId?.startsWith('free-api/')) {
+    const provider = config.freeApiProviders?.find(p => p.enabled && `free-api/${p.id}/${p.modelId}` === modelId);
+    if (!provider) return { active: false, reason: '直连渠道未启用或模型未注册' };
+    model = { ...freeApiModel(provider), enabled: model?.enabled !== false };
+  }
   if (!model) {
     if (overrides.allowUnknown === false) {
       return { active: false, reason: '未在模型表注册的路线' };
@@ -627,6 +690,7 @@ export function evaluateAllTasks(config, opts = {}) {
 export function formatModelBadge(config, routeId) {
   const m = config.models.find((x) => x.id === routeId);
   if (!m) return `\`${routeId}\``;
+  if (m.channel === 'free-api') return `直连 \`${routeId}\``;
   const chName =
     m.channel === 'codex'
       ? 'Codex'
@@ -851,12 +915,14 @@ function writeConfigUnlocked(
     conflict.diskRevision = prevRevision;
     throw conflict;
   }
+  const sanitized = JSON.parse(JSON.stringify(config, omitApiKey));
   const next = {
-    ...config,
+    ...normalizeFreeApiConfig(sanitized),
     version: 1,
     revision: Math.max(prevRevision, Number(config?.revision || 0)) + 1,
     autoDelegate: config?.autoDelegate !== false,
-    codexPolicy: { ...createDefaultCodexPolicy(), ...(config?.codexPolicy || {}) },
+    quotaPolicy: normalizeQuotaPolicy(config?.quotaPolicy),
+    codexPolicy: { ...createDefaultCodexPolicy(), ...sanitized.codexPolicy },
     updatedAt: new Date().toISOString(),
   };
   delete next._configCorrupt;
@@ -891,7 +957,8 @@ export function mutateConfigLocked(mutator, opts = {}) {
   return withJsonFileLock(
     configPath,
     () => {
-      const current = loadConfig(configPath);
+      // A first patch already holds this lock. loadConfig would try to acquire it again to save defaults.
+      const current = fs.existsSync(configPath) ? loadConfig(configPath) : createDefaultConfig();
       if (current?._configCorrupt && !opts.allowCorruptOverwrite) {
         const err = new Error('配置文件处于损坏保护态，已拒绝自动修改');
         err.code = 'NAGI_CONFIG_CORRUPT_PROTECTED';
@@ -908,21 +975,83 @@ export function mutateConfigLocked(mutator, opts = {}) {
   );
 }
 
-export function loadUsageLedger(ledgerPath = DEFAULT_USAGE_LEDGER_PATH) {
+export function loadUsageLedger(ledgerPath = DEFAULT_USAGE_LEDGER_PATH, { strict = false } = {}) {
   try {
     if (fs.existsSync(ledgerPath)) {
       const parsed = JSON.parse(fs.readFileSync(ledgerPath, 'utf8').replace(/^\uFEFF/, ''));
       if (parsed && typeof parsed === 'object' && parsed.channels) return parsed;
+      if (strict) throw new Error('用量账本格式异常，已取消校准');
     }
-  } catch {
+  } catch (err) {
+    if (strict) throw err;
     // Start fresh.
   }
   return { version: 1, updatedAt: new Date().toISOString(), channels: {}, models: {}, recent: [] };
 }
 
+export function setCodeBuddyCalibration(
+  { slotId = 'default', officialRemaining, source = 'manual', note = '' },
+  ledgerPath = DEFAULT_USAGE_LEDGER_PATH,
+) {
+  if (!Number.isFinite(officialRemaining) || officialRemaining < 0) {
+    throw new Error('officialRemaining 必须是非负有限数字');
+  }
+  const cleanSlot = typeof slotId === 'string' ? slotId.trim() : '';
+  if (
+    !cleanSlot ||
+    (cleanSlot !== 'default' && !/^[A-Za-z0-9_-]{1,24}$/.test(cleanSlot)) ||
+    ['__proto__', 'prototype', 'constructor'].includes(cleanSlot)
+  ) {
+    throw new Error('无效的 CodeBuddy 槽位 slotId');
+  }
+  if (typeof source !== 'string' || typeof note !== 'string') throw new Error('source 和 note 必须是字符串');
+  return withJsonFileLock(ledgerPath, () => {
+    const ledger = loadUsageLedger(ledgerPath, { strict: true });
+    const calibratedAt = new Date().toISOString();
+    const anchor = { officialRemaining, calibratedAt, spentSinceCalibration: 0, source, note };
+    ledger.cbCalibration ??= {};
+    if (Array.isArray(ledger.cbCalibration) || typeof ledger.cbCalibration !== 'object') {
+      throw new Error('校准记录格式异常，已取消校准');
+    }
+    ledger.cbCalibration[cleanSlot] = anchor;
+    ledger.updatedAt = calibratedAt;
+    atomicWrite(ledgerPath, `${JSON.stringify(ledger, null, 2)}\n`);
+    return anchor;
+  });
+}
+
+export function computeCalibratedCodeBuddyBalance(ledger, { slotId = 'default' } = {}) {
+  const anchor = ledger?.cbCalibration?.[slotId];
+  const since = Date.parse(anchor?.calibratedAt);
+  if (!Number.isFinite(since) || !Number.isFinite(anchor?.officialRemaining) || anchor.officialRemaining < 0) {
+    return { calibrated: false };
+  }
+  const { officialRemaining, calibratedAt, source } = anchor;
+  let recentDelta = 0;
+  for (const row of Array.isArray(ledger.recent) ? ledger.recent : []) {
+    if (row?.channel !== 'codebuddy' || (row.accountSlot ?? row.slotId ?? 'default') !== slotId || !(Date.parse(row.at) > since)) continue;
+    const cost = Number(row.estimatedCredits);
+    if (Number.isFinite(cost) && cost > 0) recentDelta += cost;
+  }
+  const persistedSpent = Number.isFinite(anchor.spentSinceCalibration) && anchor.spentSinceCalibration > 0
+    ? anchor.spentSinceCalibration
+    : 0;
+  const delta = Math.max(persistedSpent, recentDelta);
+  return {
+    calibrated: true,
+    officialRemaining,
+    deltaSinceCalibration: Number(delta.toFixed(4)),
+    estimatedRemaining: delta === 0 ? officialRemaining : Math.max(0, Number((officialRemaining - delta).toFixed(4))),
+    calibratedAt,
+    source,
+  };
+}
+
 export function recordUsageEvent(
   {
     channel,
+    slotId,
+    accountSlot,
     route,
     model,
     ok,
@@ -964,6 +1093,8 @@ export function recordUsageEvent(
       const costChannel =
         channel === 'codex' || String(route || '').startsWith('codex/')
           ? 'codex'
+          : channel === 'free-api' || route?.startsWith('free-api/')
+            ? (isFreeApiRoute(route) ? 'free' : 'account')
           : channel === 'ofm-minimax' || String(route || '').startsWith('minimax/')
             ? 'account'
             : billingType === 'free' ||
@@ -1006,6 +1137,16 @@ export function recordUsageEvent(
       }
       ledger.dailyCredits ??= {};
       ledger.dailyCredits[today] = Number(((ledger.dailyCredits[today] || 0) + (Number(estimatedCredits) || 0)).toFixed(4));
+      // P1-01: Persist cumulative CodeBuddy spend per calibrated slot so recent[120] eviction never inflates remaining balance.
+      if (channel === 'codebuddy' && Number.isFinite(Number(estimatedCredits)) && Number(estimatedCredits) > 0) {
+        const effSlot = accountSlot ?? slotId ?? 'default';
+        const anchor = ledger.cbCalibration?.[effSlot];
+        const anchorMs = Date.parse(anchor?.calibratedAt);
+        const eventMs = Date.parse(nowIso);
+        if (anchor && Number.isFinite(anchorMs) && Number.isFinite(eventMs) && eventMs > anchorMs) {
+          anchor.spentSinceCalibration = Number(((Number(anchor.spentSinceCalibration) || 0) + Number(estimatedCredits)).toFixed(4));
+        }
+      }
       ledger.dailySavedAgTokens ??= {};
       ledger.dailySavedAgTokens[today] = (ledger.dailySavedAgTokens[today] || 0) + (Number(savedAgTokens) || 0);
       ledger.dailySavedAgTurns ??= {};
@@ -1059,6 +1200,8 @@ export function recordUsageEvent(
           at: nowIso,
           attemptUid: attemptUid || undefined,
           channel,
+          slotId,
+          accountSlot,
           route,
           model,
           ok,
@@ -1167,7 +1310,8 @@ export function computeEfficiencyStats(config, ledger, traces = [], nowMs = Date
       if (r.durationMs > 0) { durSum += r.durationMs; durCount += 1; }
       if (r.firstOutputMs != null && r.firstOutputMs > 0) { ttftSum += r.firstOutputMs; ttftCount += 1; }
     }
-    const isFree = freeRouteSet.has(r.route) || r.route === 'codebuddy/hy4flash-free' || String(r.route || '').startsWith('our-free-model/');
+    const isFree = r.route?.startsWith('free-api/') ? isFreeApiRoute(r.route)
+      : freeRouteSet.has(r.route) || r.route === 'codebuddy/hy4flash-free' || r.route?.startsWith('our-free-model/');
     if (r.channel === 'codex') {
       weeklyCodexCalls += 1;
     } else if (isFree) {
@@ -1192,7 +1336,7 @@ export function computeEfficiencyStats(config, ledger, traces = [], nowMs = Date
         if (t.durationMs > 0) { durSum += t.durationMs; durCount += 1; }
         if (t.firstOutputMs != null && t.firstOutputMs > 0) { ttftSum += t.firstOutputMs; ttftCount += 1; }
       }
-      if (freeRouteSet.has(t.hitRoute) || t.hitRoute === 'codebuddy/hy4flash-free') {
+      if (t.hitRoute?.startsWith('free-api/') ? isFreeApiRoute(t.hitRoute) : freeRouteSet.has(t.hitRoute) || t.hitRoute === 'codebuddy/hy4flash-free') {
         weeklyFreeCalls += 1;
         estimatedCreditsSaved += 0.15;
       }
@@ -1215,6 +1359,7 @@ export function computeEfficiencyStats(config, ledger, traces = [], nowMs = Date
     const ch = String(row.channel || '');
     const rt = String(row.route || '');
     if (ch === 'codex' || rt.startsWith('codex/')) return 'codex';
+    if (ch === 'free-api' || rt.startsWith('free-api/')) return isFreeApiRoute(rt) ? 'free' : 'account';
     if (ch === 'ofm-minimax' || rt.startsWith('minimax/')) return 'account';
     if (
       row.billingType === 'free' ||
@@ -1561,6 +1706,7 @@ export function getBuiltInProfiles() {
   catDragonCfg.quotaPolicy = { ...createDefaultQuotaPolicy(), enabled: false };
   catDragonCfg.channels.codex.enabled = true;
   catDragonCfg.channels.codebuddy.enabled = false;
+  catDragonCfg.channels['free-api'].enabled = false;
   catDragonCfg.channels['ofm-kilo'].enabled = false;
   catDragonCfg.channels['ofm-eac'].enabled = false;
   catDragonCfg.channels['ofm-minimax'].enabled = false;
@@ -1686,7 +1832,7 @@ export function getBuiltInProfiles() {
 export function loadCustomProfiles(profilesPath = DEFAULT_PROFILES_PATH) {
   try {
     if (fs.existsSync(profilesPath)) {
-      const parsed = JSON.parse(fs.readFileSync(profilesPath, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(profilesPath, 'utf8'), omitApiKey);
       if (Array.isArray(parsed?.profiles)) return parsed.profiles;
     }
   } catch {
@@ -1704,7 +1850,7 @@ export function saveCustomProfile({ name, description = '', config }, profilesPa
   if (!cleanName) throw new Error('预设名称不能为空');
   const existing = loadCustomProfiles(profilesPath);
   const id = `custom-${Date.now()}`;
-  const snapshot = JSON.parse(JSON.stringify(config));
+  const snapshot = JSON.parse(JSON.stringify(config, omitApiKey));
   snapshot.activeProfileId = id;
   const entry = {
     id,
@@ -1756,6 +1902,7 @@ export function applyProfileById(
 
     // P0-A: preserve user's manual single-model disabled toggles & extra synced/scanned models when switching built-in profiles
     if (preserveModelToggles && profile.builtin && Array.isArray(current.models)) {
+      nextCfg.freeApiProviders = current.freeApiProviders;
       const curById = new Map(current.models.map((m) => [m.id, m]));
       const nextIds = new Set();
       nextCfg.models = nextCfg.models.map((m) => {
@@ -1805,6 +1952,7 @@ export function validateAndNormalizeImportedConfig(raw) {
     throw new Error('导入内容必须为 JSON 对象');
   }
   // Support both raw team-config.json AND exported bundle { config, customProfiles }
+  obj = JSON.parse(JSON.stringify(obj, omitApiKey));
   const cfg = obj.config && typeof obj.config === 'object' ? obj.config : obj;
   if (!cfg.channels || typeof cfg.channels !== 'object') {
     throw new Error('配置缺少有效的 channels 字段');
@@ -1824,7 +1972,7 @@ export function validateAndNormalizeImportedConfig(raw) {
     draining: false,
     budgetMode: validModes.has(cfg.budgetMode) ? cfg.budgetMode : 'all',
     activeProfileId: cfg.activeProfileId || 'imported',
-    quotaPolicy: { ...createDefaultQuotaPolicy(), ...(cfg.quotaPolicy || {}) },
+    quotaPolicy: normalizeQuotaPolicy(cfg.quotaPolicy),
     codexPolicy: { ...createDefaultCodexPolicy(), ...(cfg.codexPolicy || {}) },
     redactionPolicy: { ...createDefaultRedactionPolicy(), ...(cfg.redactionPolicy || {}) },
     contextPolicy: { ...createDefaultContextPolicy(), ...(cfg.contextPolicy || {}) },
@@ -1832,11 +1980,12 @@ export function validateAndNormalizeImportedConfig(raw) {
     routingPolicy: { ...createDefaultRoutingPolicy(), ...(cfg.routingPolicy || {}) },
     updatedAt: new Date().toISOString(),
     channels: { ...base.channels, ...cfg.channels },
+    freeApiProviders: cfg.freeApiProviders,
     models: cfg.models,
     tasks: cfg.tasks.map((t) => ({ ...t, routeHints: normalizeRouteHints(t.routeHints, t.id) })),
   };
   const customProfiles = Array.isArray(obj.customProfiles)
     ? obj.customProfiles.filter((p) => p && !p.builtin && p.id && p.name && p.config)
     : null;
-  return { config: normalized, customProfiles };
+  return { config: normalizeFreeApiConfig(normalized), customProfiles };
 }

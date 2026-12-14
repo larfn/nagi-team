@@ -9,6 +9,7 @@ const { values } = parseArgs({
   options: {
     task: { type: 'string' },
     model: { type: 'string' },
+    'account-slot': { type: 'string' },
     fallback: { type: 'string', multiple: true, default: [] },
     'out-dir': { type: 'string' },
     'max-turns': { type: 'string', default: '1' },
@@ -87,7 +88,7 @@ if (!values['ignore-config']) {
 }
 
 const pkgDir = path.join(
-  process.env.USERPROFILE,
+  process.env.USERPROFILE || os.homedir(),
   '.agents/nagi-team-runtime/codebuddy/node_modules/@tencent-ai/codebuddy-code',
 );
 let cli;
@@ -170,43 +171,19 @@ function writeActiveRun(patch) {
   activeRun.update(patch);
 }
 
-function loadHealth() {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(healthPath, 'utf8'));
-    if (parsed && typeof parsed === 'object' && parsed.routes) return parsed;
-  } catch {
-    // Fresh state.
-  }
-  return { version: 1, updatedAt: new Date().toISOString(), routes: {} };
-}
-
-function saveHealth(state) {
-  try {
-    fs.mkdirSync(path.dirname(healthPath), { recursive: true });
-    state.updatedAt = new Date().toISOString();
-    const tmp = `${healthPath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
-    try {
-      fs.renameSync(tmp, healthPath);
-    } catch {
-      fs.copyFileSync(tmp, healthPath);
-      fs.rmSync(tmp, { force: true });
-    }
-  } catch {
-    // Non-fatal in sandboxed test fixtures.
-  }
-}
-
-function classifyCodeBuddyError({ state, code, hasFinalResult, isErrorResult, resultText, stderrText }) {
+function classifyCodeBuddyError({ state, code, hasFinalResult, isErrorResult, resultText, stderrText, accountSlot }) {
   if (state === 'degenerate-output') return state;
   if (state === 'timed-out') return 'timed-out';
   if (state === 'cancelled') return 'cancelled';
   if (state === 'launch-failed') return 'preflight-error';
-  if (state === 'partial') return 'partial';
+  if (state === 'partial' && !accountSlot) return 'partial';
   if (state === 'exited' && code === 0 && hasFinalResult && !isErrorResult) return null;
-  const combined = `${stderrText} ${resultText}`.toLowerCase();
-  if (/\b(?:http|status)\s*[:=]?\s*402\b|insufficient.?balance|quota.?exceeded|usage limit|余额不足|积分不足|额度不足|额度已用尽/.test(combined)) return 'quota-exceeded';
-  if (/\b(?:http|status)\s*[:=]?\s*429\b|rate.?limit|too many requests|限流/.test(combined)) return 'rate-limited';
+  // Partial assistant text can itself discuss rate limits. Only use actual stream diagnostics.
+  const combined = (state === 'partial' ? stderrText : `${stderrText} ${resultText}`).toLowerCase();
+  const status = accountSlot && combined.match(/(?:^\s*|\b(?:http|status(?:_?code)?|code|result|error)["'\s:=]*)(402|429)\b/)?.[1];
+  if (status === '402' || /\b(?:http|status)\s*[:=]?\s*402\b|insufficient.?balance|quota.?exceeded|usage limit|余额不足|积分不足|额度不足|额度已用尽/.test(combined)) return 'quota-exceeded';
+  if (status === '429' || /\b(?:http|status)\s*[:=]?\s*429\b|rate.?limit|too many requests|限流/.test(combined)) return 'rate-limited';
+  if (state === 'partial') return 'partial';
   if (/\b(?:http|status)\s*[:=]?\s*(?:401|403)\b|unauthorized|not logged in|login required|authentication failed|未登录|请先登录/.test(combined)) return 'auth-failed';
   if (/context.?length|maximum context|too many tokens|token limit|prompt is too long|input.*too (?:long|large)|max.?tokens|exceeds.*context|上下文过长|超出.*上下文/.test(combined)) return 'context-length-exceeded';
   if (/invalid.?json|json.?parse|schema.?error|malformed.?json|format.?error|格式错误|无法解析/.test(combined)) return 'format-error';
@@ -215,47 +192,30 @@ function classifyCodeBuddyError({ state, code, hasFinalResult, isErrorResult, re
   return null;
 }
 
-function updateHealth(routeKey, ok, category, message) {
-  const health = loadHealth();
-  const prev = health.routes[routeKey] || { consecutiveFailures: 0, recentOutcomes: [] };
-  const prevOutcomes = Array.isArray(prev.recentOutcomes) ? prev.recentOutcomes : [];
-  if (ok) {
-    const recentOutcomes = [1, ...prevOutcomes].slice(0, 10);
-    const successes = recentOutcomes.filter((v) => v === 1).length;
-    health.routes[routeKey] = {
-      consecutiveFailures: 0,
-      lastCategory: null,
-      cooldownUntil: null,
-      needsRecheck: false,
-      recentOutcomes,
-      successRatePct: Math.round((successes / recentOutcomes.length) * 100),
-      lastSuccessAt: new Date().toISOString(),
-    };
-  } else if (category && category !== 'cancelled') {
-    const failures = (prev.consecutiveFailures || 0) + 1;
-    const recentOutcomes = [0, ...prevOutcomes].slice(0, 10);
-    const successes = recentOutcomes.filter((v) => v === 1).length;
-    let cooldownMs = 0;
-    if (category === 'quota-exceeded') cooldownMs = 15 * 60 * 1000;
-    else if (category === 'rate-limited') cooldownMs = Math.min(120_000 * 2 ** (failures - 1), 15 * 60 * 1000);
-    else if (category === 'auth-failed') cooldownMs = 5 * 60 * 1000;
-    else if (category === 'timed-out' && failures >= 2) cooldownMs = Math.min(90_000 * 2 ** (failures - 2), 10 * 60 * 1000);
-    health.routes[routeKey] = {
-      consecutiveFailures: failures,
-      lastCategory: category,
-      lastMessage: message ? String(message).slice(0, 240) : undefined,
-      lastFailureAt: new Date().toISOString(),
-      cooldownUntil: cooldownMs > 0 ? new Date(Date.now() + cooldownMs).toISOString() : null,
-      needsRecheck: failures >= 3,
-      recentOutcomes,
-      successRatePct: Math.round((successes / recentOutcomes.length) * 100),
-      lastSuccessAt: prev.lastSuccessAt || null,
-    };
-  }
-  saveHealth(health);
+function isAccountLimit(category) {
+  return category === 'quota-exceeded' || category === 'rate-limited';
 }
 
-function recordCodeBuddyLedger({ recordUsageEvent, computeRunSavings, attemptModel, attemptIndex, ok,
+function updateHealth(resilience, model, accountSlot, ok, category, message) {
+  if (!ok && (!category || category === 'cancelled')) return;
+  resilience.updateHealthLocked(healthPath, (health) => {
+    const modelKey = `codebuddy/${model}`;
+    const slotKey = `codebuddy:${accountSlot}`;
+    if (ok) {
+      resilience.recordRouteSuccess(health, modelKey);
+      // Another in-flight request may have just exhausted the same account.
+      if (accountSlot && !resilience.getRouteCooldown(health, slotKey).coolingDown) {
+        resilience.recordRouteSuccess(health, slotKey);
+      }
+    } else if (accountSlot && isAccountLimit(category)) {
+      resilience.recordRouteFailure(health, slotKey, { category });
+    } else {
+      resilience.recordRouteFailure(health, modelKey, { category, message: message.slice(0, 240) });
+    }
+  });
+}
+
+function recordCodeBuddyLedger({ recordUsageEvent, computeRunSavings, attemptModel, attemptIndex, accountSlot, ok,
   durationMs, firstOutputMs, inputTokens, outputTokens, streamActualCredits, errorCategory }) {
   const route = `codebuddy/${attemptModel}`;
   const cost = computeRunSavings({
@@ -266,7 +226,7 @@ function recordCodeBuddyLedger({ recordUsageEvent, computeRunSavings, attemptMod
   });
   const credits = Number.isFinite(streamActualCredits) ? streamActualCredits : cost.subagentCredits;
   recordUsageEvent({
-    channel: 'codebuddy', route, model: attemptModel, ok, durationMs, firstOutputMs,
+    channel: 'codebuddy', route, model: attemptModel, accountSlot, ok, durationMs, firstOutputMs,
     inputTokens, outputTokens, errorCategory, estimatedCredits: credits,
     savedAgTokens: cost.netSavedAgTokens,
     savedAgTurns: cost.savedAgTurns,
@@ -324,17 +284,6 @@ if (!values['ignore-config'] && loadedCfg) {
     }
     rawModels = filtered;
 }
-const initialHealth = loadHealth();
-const nowMs = Date.now();
-let candidateModels = values['ignore-cooldown'] || rawModels.length === 1
-  ? rawModels
-  : (() => {
-      const active = rawModels.filter((m) => {
-        const entry = initialHealth.routes?.[`codebuddy/${m}`];
-        return !entry?.cooldownUntil || Date.parse(entry.cooldownUntil) <= nowMs;
-      });
-      return active.length > 0 ? active : rawModels;
-    })();
 
 const statusPath = path.join(outDir, 'status.json');
 const attemptsPath = path.join(outDir, 'attempts.jsonl');
@@ -390,7 +339,10 @@ function createLoopDetector({ json = false } = {}) {
   };
 }
 
-function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride = null, redaction = null, restoreFn = null, killProcessTree, recordUsageEvent, computeRunSavings, withJsonFileLock } = {}) {
+function runSingleAttempt(attemptModel, attemptIndex, isSingle, {
+  stdinOverride = null, redaction = null, restoreFn = null, resilience, recordUsageEvent, computeRunSavings,
+  accountSlot, attemptEnv = env, totalCandidates,
+} = {}) {
   return new Promise((resolve) => {
     const usePipeStdin = typeof stdinOverride === 'string';
     const input = usePipeStdin ? 'pipe' : fs.openSync(task, 'r');
@@ -420,7 +372,7 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
     const startMs = Date.now();
     let firstOutputMs = null;
     const child = spawn(process.execPath, args, {
-      env, stdio: [input, 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32',
+      env: attemptEnv, stdio: [input, 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32',
     });
     if (usePipeStdin) {
       child.stdin.on('error', () => {});
@@ -433,7 +385,7 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
       model: attemptModel,
       childPid: child.pid,
       attemptIndex,
-      totalCandidates: candidateModels.length,
+      totalCandidates,
       phase: attemptIndex > 1 ? `切换备选 #${attemptIndex}` : '等待输出',
     });
 
@@ -447,7 +399,7 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
     let streamActualCredits = null;
 
     function saveStatus(details = {}) {
-      const status = { state, startedAt, timeoutSeconds, model: attemptModel, pid: child.pid, ...details };
+      const status = { state, startedAt, timeoutSeconds, model: attemptModel, accountSlot, pid: child.pid, ...details };
       fs.writeFileSync(statusPath, `${JSON.stringify(status, null, 2)}\n`);
       return status;
     }
@@ -459,7 +411,7 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
       clearTimeout(totalTimer);
       if (stage) timeoutStage = stage;
       // A final unterminated JSON line may be decoded after the child already exited.
-      if (child.exitCode === null && child.signalCode === null && !killProcessTree(child.pid, child)) {
+      if (child.exitCode === null && child.signalCode === null && !resilience.killProcessTree(child.pid, child)) {
         stopError = '未能确认子进程已终止';
       }
       if (reason === 'degenerate-output' || reason === 'timed-out') {
@@ -479,6 +431,7 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
     const isJsonLoop = createLoopDetector({ json: true });
     let ndjsonCarry = '';
     let streamResultEvent = null;
+    let streamError = '';
     let streamDeltaText = '';
     let lastDeltaType;
 
@@ -506,6 +459,7 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
       let ev;
       try { ev = JSON.parse(trimmed); } catch { return; }
       const inner = ev.type === 'stream_event' ? ev.event : ev;
+      if (accountSlot && inner?.type === 'error') streamError = trimmed.slice(0, 3000);
       captureUsage(ev);
       if (inner !== ev) captureUsage(inner);
       const content = inner?.message?.content;
@@ -656,14 +610,16 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
           turnError ??= stderrSample.match(turnLimit)?.[0];
         }
         const errorCategory = classifyCodeBuddyError({
+          accountSlot,
           state: timeoutStage ? 'timed-out' : state,
           code,
           hasFinalResult,
           isErrorResult,
           resultText,
-          stderrText: stderrSample,
+          stderrText: streamError ? `${stderrSample} ${streamError}` : stderrSample,
         });
-        const succeeded = state === 'exited' && code === 0 && !isErrorResult && hasStdout && (!useStreamJson || hasFinalResult);
+        const succeeded = state === 'exited' && code === 0 && !isErrorResult && hasStdout &&
+          (!useStreamJson || hasFinalResult) && !(accountSlot && isAccountLimit(errorCategory));
         const record = {
           state,
           startedAt,
@@ -677,6 +633,7 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
           inputTokens,
           outputTokens,
           model: attemptModel,
+          accountSlot,
           reportedModel,
           pid: child.pid,
           cliExitCode: code,
@@ -688,16 +645,17 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
           launchError,
           stopError,
         };
-        if (rawModels.length > 1) {
+        if (rawModels.length > 1 || accountSlot) {
           fs.appendFileSync(attemptsPath, `${JSON.stringify(record)}\n`);
         }
         try {
-          withJsonFileLock(healthPath, () => updateHealth(`codebuddy/${attemptModel}`, succeeded, errorCategory, stderrSample));
+          updateHealth(resilience, attemptModel, accountSlot, succeeded, errorCategory, stderrSample);
         } catch (error) {
           record.healthUpdateError = error.code || 'health-write-error';
         }
         recordCodeBuddyLedger({
           attemptModel,
+          accountSlot,
           ok: succeeded,
           durationMs: Date.now() - startMs,
           firstOutputMs,
@@ -737,8 +695,23 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
   const resilienceMod = await import(pathToFileURL(path.join(__dirname, 'lib', 'resilience.mjs')).href);
   const routeLearningMod = await import(pathToFileURL(path.join(__dirname, 'lib', 'route-learning.mjs')).href);
   const { createActiveRun, deriveTaskLabel, recordDispatchTrace } = await import('./lib/run-tracker.mjs');
-  const { recordUsageEvent } = await import('./lib/config-store.mjs');
+  const { recordUsageEvent, loadUsageLedger } = await import('./lib/config-store.mjs');
+  const pool = await import('./lib/cb-account-pool.mjs');
   const ticketMod = await import(pathToFileURL(path.join(__dirname, 'lib', 'ticket-engine.mjs')).href);
+
+  const initialHealth = resilienceMod.loadHealth(healthPath);
+  let candidateModels = rawModels;
+  if (!values['ignore-cooldown'] && rawModels.length > 1) {
+    const active = rawModels.filter((m) => !resilienceMod.getRouteCooldown(initialHealth, `codebuddy/${m}`).coolingDown);
+    if (active.length) candidateModels = active;
+  }
+  const preferredSlot = values['account-slot'];
+  if (preferredSlot !== undefined) pool.validateAccountSlot(preferredSlot);
+  const accounts = pool.listAccounts({ runtimeDir, health: initialHealth });
+  if (accounts.length && preferredSlot && !accounts.some((slot) => slot.id === preferredSlot)) {
+    throw new Error(`未托管 CodeBuddy 槽位 ${preferredSlot}`);
+  }
+  const excludeSlots = [];
 
   const routingPolicy = { ...routeLearningMod.createDefaultRoutingPolicy(), ...(loadedCfg?.routingPolicy || {}) };
   const hintMatch = !values['task-type'] && routingPolicy.enableRouteHints && loadedCfg
@@ -811,7 +784,8 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
   const snapshot = () => envelopeMod.snapshotDirectoryState(outputWatchDir, 1200, outDir);
   const beforeSnap = outputWatchDir ? snapshot() : null;
 
-  const isSingle = effectiveModels.length === 1;
+  const totalCandidates = effectiveModels.length + Math.max(0, accounts.length - 1);
+  const isSingle = totalCandidates === 1;
   const runStartedAt = new Date().toISOString();
   const runStartMs = Date.now();
   const traceAttempts = [];
@@ -820,20 +794,39 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
   try {
     activeRun = createActiveRun({
       channel: 'codebuddy', route: `codebuddy/${effectiveModels[0]}`, model: effectiveModels[0],
-      taskLabel, outDir, totalCandidates: effectiveModels.length, phase: '等待输出',
+      taskLabel, outDir, totalCandidates, phase: '等待输出',
     }, runtimeDir);
-    for (let i = 0; i < effectiveModels.length; i++) {
-      last = await runSingleAttempt(effectiveModels[i], i + 1, isSingle, {
+    for (let i = 0; i < effectiveModels.length;) {
+      // The unified dispatcher passes --ignore-cooldown for models. It does not own slot cooldowns.
+      const account = accounts.length ? pool.selectBestAccount({
+        runtimeDir, preferredSlot, excludeSlots,
+        health: resilienceMod.loadHealth(healthPath), ledger: loadUsageLedger(ledgerPath),
+      }) : null;
+      if (accounts.length && !account) {
+        if (last) break;
+        const errorMessage = 'CodeBuddy 托管账号均在冷却中';
+        const errorCategory = accounts.some((slot) => slot.cooldown.reason === 'rate-limited') ? 'rate-limited' : 'quota-exceeded';
+        fs.writeFileSync(statusPath, JSON.stringify({
+          state: 'rejected', model: effectiveModels[i], errorCategory, errorMessage, attemptCount: 0,
+        }, null, 2) + '\n');
+        throw new Error(errorMessage);
+      }
+      const isolated = account ? pool.prepareIsolatedAccountEnv(account.id, { runtimeDir, env }) : null;
+      const attemptIndex = traceAttempts.length + 1;
+      last = await runSingleAttempt(effectiveModels[i], attemptIndex, isSingle, {
+        accountSlot: isolated?.slotId,
+        attemptEnv: isolated?.env,
+        totalCandidates,
         stdinOverride: usePromptOverride ? finalPromptText : null,
         redaction,
         restoreFn,
-        killProcessTree: resilienceMod.killProcessTree,
+        resilience: resilienceMod,
         recordUsageEvent,
         computeRunSavings: ticketMod.computeRunSavings,
-        withJsonFileLock: resilienceMod.withJsonFileLock,
       });
       traceAttempts.push({
-        index: i + 1,
+        index: attemptIndex,
+        accountSlot: last.record.accountSlot,
         route: `codebuddy/${last.record.model}`,
         model: last.record.model,
         channel: 'codebuddy',
@@ -848,13 +841,16 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
         durationMs: last.durationMs,
         firstOutputMs: last.firstOutputMs,
       });
-      routeLearningMod.recordStickyOutcome({
-        route: `codebuddy/${last.record.model}`,
-        taskScope: effectiveTaskScope,
-        category: last.record.errorCategory || null,
-        ok: last.succeeded,
-        policy: routingPolicy,
-      });
+      const retryAccount = account && isAccountLimit(last.record.errorCategory);
+      if (!retryAccount) {
+        routeLearningMod.recordStickyOutcome({
+          route: `codebuddy/${last.record.model}`,
+          taskScope: effectiveTaskScope,
+          category: last.record.errorCategory || null,
+          ok: last.succeeded,
+          policy: routingPolicy,
+        });
+      }
       if (!isSingle) {
         fs.copyFileSync(last.resultPath, finalResultPath);
         fs.copyFileSync(last.stderrPath, finalStderrPath);
@@ -868,7 +864,7 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
         record.contextAction = ctxRes.action;
         record.estimatedTokens = ctxRes.metrics?.estimatedTokens;
       }
-      const finalStatus = isSingle ? record : { ...record, attemptCount: i + 1 };
+      const finalStatus = isSingle ? record : { ...record, attemptCount: attemptIndex };
       fs.writeFileSync(statusPath, `${JSON.stringify(finalStatus, null, 2)}\n`);
 
       if (
@@ -887,6 +883,13 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, { stdinOverride 
         if (fs.existsSync(outputDir) && fs.readdirSync(outputDir).length > 0) {
           break;
         }
+      }
+      // Only replay after the existing write guards, and never retry a depleted slot in this invocation.
+      if (retryAccount) {
+        excludeSlots.push(account.id);
+        if (excludeSlots.length >= accounts.length) break;
+      } else {
+        i++;
       }
     }
   } finally {

@@ -1,4 +1,4 @@
-# Nagi Team (v2.4.0 — Antigravity 主控版)
+# Nagi Team (v2.5.0 — Antigravity 主控版)
 
 本插件基于 Nagi Studio 的 `team` 与 `setup-team` 深度本地化重构，默认由 **Antigravity** 担任主控 Agent，统一调度 **Codex CLI**、**CodeBuddy CLI** 与 **DSH Our Free Model（26 条实测白名单）** 共 45 个子模型，并提供原生双模 **MCP App 控制中心** 与 **Windows 桌面常驻悬浮窗（HUD）**。
 

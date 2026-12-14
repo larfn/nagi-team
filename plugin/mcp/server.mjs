@@ -33,6 +33,7 @@ import {
   renderTeamMarkdown,
   saveConfig,
   saveCustomProfile,
+  setCodeBuddyCalibration,
   validateAndNormalizeImportedConfig,
 } from '../scripts/lib/config-store.mjs';
 import {
@@ -49,7 +50,10 @@ import {
   loadDispatchTraces,
   pruneRuntimeArtifacts,
 } from '../scripts/lib/run-tracker.mjs';
-import { collectAllQuotas } from '../scripts/lib/quota-probe.mjs';
+import { collectAllQuotas, describeCodexQuota } from '../scripts/lib/quota-probe.mjs';
+import { getCheckinStatus, markSlotCheckedIn, runCheckinAll } from '../scripts/lib/cb-checkin.mjs';
+import { captureAccount, listAccounts, removeAccount, renameAccount, setActiveAccount } from '../scripts/lib/cb-account-pool.mjs';
+import { readLiveCodexQuota, resolveCodexWindows, startCodexSessionWatcher } from '../scripts/lib/codex-usage.mjs';
 import { redactText, restoreText } from '../scripts/lib/redactor.mjs';
 import { applyScannedModelsToConfig, scanUpstreamFreeModels } from '../scripts/lib/ofm-scanner.mjs';
 import { syncCodexModelsIntoConfig } from '../scripts/lib/codex-sync.mjs';
@@ -69,6 +73,7 @@ import { finalizeDrainIfIdle, runUnifiedDispatch } from '../scripts/nagi-dispatc
 import { runDagDispatch } from '../scripts/lib/dag-runner.mjs';
 import {
   getHudStatus,
+  getHudSnapshotPath,
   toggleHud,
   writeHudSnapshot,
 } from '../scripts/lib/hud-manager.mjs';
@@ -98,7 +103,7 @@ function readUiHtml() {
   return rawHtml.includes('</head>') ? rawHtml.replace('</head>', `  ${metaTag}\n</head>`) : `${metaTag}\n${rawHtml}`;
 }
 
-async function buildDashboardState({ activeProbe = false, syncCodex = true, promoteFlagship = false } = {}) {
+async function buildDashboardState({ activeProbe = false, syncCodex = true, promoteFlagship = false, cbSlotId } = {}) {
   let config = loadConfig(DEFAULT_CONFIG_PATH);
   let codexSyncInfo = null;
   if (syncCodex && !config._configCorrupt) {
@@ -126,10 +131,17 @@ async function buildDashboardState({ activeProbe = false, syncCodex = true, prom
     }
   }
   const quotas = await collectAllQuotas({
+    config,
     healthPath: DEFAULT_HEALTH_PATH,
     ledgerPath: DEFAULT_USAGE_LEDGER_PATH,
+    cbSlotId,
     activeProbe,
   });
+  try {
+    quotas.codebuddy.checkin = getCheckinStatus();
+  } catch {
+    quotas.codebuddy.checkin = { error: '签到记录或账号池读取失败', slots: [] };
+  }
   config = loadConfig(DEFAULT_CONFIG_PATH);
   const health = loadHealth(DEFAULT_HEALTH_PATH);
   const ledger = loadUsageLedger(DEFAULT_USAGE_LEDGER_PATH);
@@ -218,9 +230,10 @@ async function buildDashboardState({ activeProbe = false, syncCodex = true, prom
       })),
       codex5hRem: quotas.codex?.primaryWindow?.remainingPercent ?? null,
       codexWeekRem: quotas.codex?.secondaryWindow?.remainingPercent ?? null,
+      codexLiveUpdatedAt: quotas.codex?.lastSnapshotAt ?? null,
       cbTodayCalls: quotas.codebuddy?.todayCalls ?? 0,
       cbCredits: quotas.codebuddy?.estimatedCredits ?? 0,
-      ofmReady: (quotas.ofm?.confirmedTotal || 0) - (quotas.ofm?.activeCooldownCount || 0),
+      ofmReady: quotas.ofm?.readyCount ?? 0,
       ofmTotal: quotas.ofm?.confirmedTotal || 0,
       todaySavedAgTokens: efficiency.netSavedAgTokens ?? efficiency.todaySavedAgTokens ?? 0,
       todayGrossSavedAgTokens: efficiency.todaySavedAgTokens || 0,
@@ -249,7 +262,7 @@ function summarizeForModel(state) {
   const codex5h = q.codex.primaryWindow.remainingPercent != null
     ? `剩余 ${q.codex.primaryWindow.remainingPercent}%（已用 ${q.codex.primaryWindow.usedPercent}%）`
     : '未知';
-  const ofmGw = q.ofm.gatewayOnline === true ? '网关在线' : q.ofm.gatewayOnline === false ? '网关离线(Kilo直连可用)' : '快照模式';
+  const ofmGw = q.ofm.statusLabel;
   return `Nagi Team 控制面板已就绪：多 Agent 协作${statusText}（模式：${s.budgetMode}，可用子模型 ${s.activeModels}/${s.totalModels}，任务路由 ${s.taskCount} 项；Codex 5h：${codex5h}；OFM：${ofmGw}）。`;
 }
 
@@ -345,6 +358,12 @@ function patchDashboardConfig(patch) {
   mutateConfigLocked(
     (cfg) => {
       switch (patch?.op) {
+        case 'set-free-api-enabled': {
+          const provider = cfg.freeApiProviders.find(p => p.id === patch.providerId);
+          if (!provider || typeof patch.enabled !== 'boolean') throw new Error('无效的第三方 API 渠道或开关');
+          provider.enabled = patch.enabled;
+          return cfg;
+        }
         case 'set-model-enabled': {
           if (typeof patch.enabled !== 'boolean') throw new Error('set-model-enabled 的 enabled 必须是布尔值');
           const target = (cfg.models || []).find((m) => m.id === patch.modelId);
@@ -449,7 +468,7 @@ function readResultFile(dir, name) {
 }
 
 const server = new Server(
-  { name: 'nagi-team-control-panel', version: '2.4.1' },
+  { name: 'nagi-team-control-panel', version: '2.5.1' },
   { capabilities: { resources: {}, tools: {} } },
 );
 
@@ -628,6 +647,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             enum: [
               'get_state',
               'refresh_quotas',
+              'calibrate_cb_quota',
               'save_config',
               'patch_config',
               'reset_defaults',
@@ -649,7 +669,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: 'nagi_registry_ops',
       title: 'Nagi Model Registry & Health Gateway',
-      description: '面板模型目录、探活与熔断维护网关：Codex 本地目录同步、OFM 上游扫描入库、单模型探活、冷却重置与避坑清理。',
+      description: '面板模型目录、探活与熔断维护网关，支持 CodeBuddy 账号管理与签到校准、Codex 本地目录同步、OFM 上游扫描入库、单模型探活、冷却重置与避坑清理。',
       inputSchema: {
         type: 'object',
         required: ['op'],
@@ -658,6 +678,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: 'string',
             enum: [
               'sync_codex_models',
+              'capture_cb_account',
+              'switch_cb_account',
+              'remove_cb_account',
+              'rename_cb_account',
+              'cb_checkin_status',
+              'cb_checkin_all',
+              'cb_checkin_mark',
               'scan_ofm_models',
               'apply_scanned_models',
               'probe_model',
@@ -714,6 +741,7 @@ const GATEWAY_TO_INTERNAL = {
   nagi_config_manage: {
     get_state: 'nagi_get_state',
     refresh_quotas: 'nagi_refresh_quotas',
+    calibrate_cb_quota: 'nagi_calibrate_cb_quota',
     save_config: 'nagi_save_config',
     patch_config: 'nagi_patch_config',
     reset_defaults: 'nagi_reset_defaults',
@@ -727,6 +755,13 @@ const GATEWAY_TO_INTERNAL = {
   },
   nagi_registry_ops: {
     sync_codex_models: 'nagi_sync_codex_models',
+    capture_cb_account: 'nagi_capture_cb_account',
+    switch_cb_account: 'nagi_switch_cb_account',
+    remove_cb_account: 'nagi_remove_cb_account',
+    rename_cb_account: 'nagi_rename_cb_account',
+    cb_checkin_status: 'nagi_cb_checkin_status',
+    cb_checkin_all: 'nagi_cb_checkin_all',
+    cb_checkin_mark: 'nagi_cb_checkin_mark',
     scan_ofm_models: 'nagi_scan_ofm_models',
     apply_scanned_models: 'nagi_apply_scanned_models',
     probe_model: 'nagi_probe_model',
@@ -861,6 +896,82 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     };
   }
 
+  if (['nagi_cb_checkin_status', 'nagi_cb_checkin_all', 'nagi_cb_checkin_mark'].includes(name)) {
+    let markResult;
+    if (name === 'nagi_cb_checkin_all') {
+      await runCheckinAll({ openBrowser: args.openBrowser === true });
+    } else if (name === 'nagi_cb_checkin_mark') {
+      const { slotId, pointsGained, officialRemaining } = args;
+      if (officialRemaining !== undefined && (!Number.isFinite(officialRemaining) || officialRemaining < 0)) {
+        throw new Error('officialRemaining 必须是非负有限数字');
+      }
+      markSlotCheckedIn(slotId, { pointsGained, expectedDate: args.expectedDate });
+      markResult = { checkinOk: true, calibrationOk: null, calibrationError: null };
+      if (officialRemaining !== undefined) {
+        try {
+          setCodeBuddyCalibration({ slotId, officialRemaining, source: 'checkin' }, DEFAULT_USAGE_LEDGER_PATH);
+          markResult.calibrationOk = true;
+        } catch {
+          markResult.calibrationOk = false;
+          markResult.calibrationError = '余额校准失败，请检查用量账本后单独校准';
+        }
+      }
+    }
+    const state = await buildDashboardState({ syncCodex: false });
+    const status = state.quotas.codebuddy.checkin;
+    const text = status.error || (status.allSigned ? '✓ 今日已签' : `今日已签 ${status.signedCount}/${status.totalSlots}，请核对未签账号`);
+    const summary = markResult?.calibrationError ? text + '。' + markResult.calibrationError : text;
+    return { content: [{ type: 'text', text: summary }], structuredContent: { ...state, ...markResult } };
+  }
+
+  if (name === 'nagi_capture_cb_account') {
+    const slot = captureAccount(args.slotId, { label: args.label });
+    const state = await buildDashboardState({ syncCodex: false });
+    // Only expose display metadata, never the full fingerprint or profile paths.
+    const lastCbAccountOp = {
+      op: 'capture', slotId: slot.id, label: slot.label, deduplicated: slot.deduplicated,
+      accountHint: slot.accountHint, totalAccounts: state.quotas.codebuddy.accounts.length, at: slot.capturedAt,
+    };
+    return {
+      content: [{ type: 'text', text: JSON.stringify({ lastCbAccountOp }) }],
+      structuredContent: { ...state, lastCbAccountOp },
+    };
+  }
+
+  if (['nagi_switch_cb_account', 'nagi_remove_cb_account', 'nagi_rename_cb_account'].includes(name)) {
+    let message;
+    if (name === 'nagi_remove_cb_account') {
+      removeAccount(args.slotId);
+      message = '已删除 CodeBuddy 账号';
+    } else if (name === 'nagi_rename_cb_account') {
+      renameAccount(args.slotId, args.label);
+      message = '已重命名 CodeBuddy 账号';
+    } else {
+      setActiveAccount(args.slotId);
+      message = 'CodeBuddy 首选账号已切换';
+    }
+    return {
+      content: [{ type: 'text', text: message }],
+      structuredContent: await buildDashboardState({ syncCodex: false }),
+    };
+  }
+
+  if (name === 'nagi_calibrate_cb_quota') {
+    const accounts = listAccounts();
+    const activeId = accounts.find((account) => account.active)?.id;
+    const targetSlot = args.slotId ?? activeId ?? 'default';
+    // P1-03: Validate target slot exists when managed accounts are active, and keep main dashboard aligned with activeSlot.
+    if (accounts.length > 0 && !accounts.some((account) => account.id === targetSlot)) {
+      throw new Error(`未找到已托管的 CodeBuddy 账号槽位：${targetSlot}`);
+    }
+    setCodeBuddyCalibration({ slotId: targetSlot, officialRemaining: args.officialRemaining, note: args.note }, DEFAULT_USAGE_LEDGER_PATH);
+    const state = await buildDashboardState({ syncCodex: false, cbSlotId: accounts.length === 0 ? targetSlot : undefined });
+    return {
+      content: [{ type: 'text', text: 'CodeBuddy 余额已校准' }],
+      structuredContent: state,
+    };
+  }
+
   if (name === 'nagi_save_config') {
     if (!args?.config || typeof args.config !== 'object') {
       throw new Error('缺少有效的 config 参数');
@@ -951,6 +1062,21 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 
   if (name === 'nagi_poll_runs') {
+    if (args.codexOnly === true) {
+      const live = readLiveCodexQuota();
+      if (!live || Date.parse(live.updatedAt) < Date.parse(args.since)) return { content: [] };
+      if (live.updatedAt === args.since) {
+        const { primaryWindow, secondaryWindow } = resolveCodexWindows(live);
+        // A separate error-only rollout may already have exhausted this window.
+        if (args.limitReached && !primaryWindow.resetExpired) return { content: [] };
+        if (primaryWindow.remainingPercent === args.five && secondaryWindow.remainingPercent === args.week) {
+          return { content: [] };
+        }
+      }
+      const codex = describeCodexQuota(live, loadHealth());
+      const quotaState = evaluateQuotaPolicy(loadConfig(), { ledger: loadUsageLedger(), quotas: { codex } });
+      return { content: [], structuredContent: { codex, quotaState } };
+    }
     const activeRuns = listActiveRuns(DEFAULT_RUNTIME_DIR);
     if (activeRuns.length === 0) finalizeDrainIfIdle();
     const { enabled, draining, revision } = loadConfig(DEFAULT_CONFIG_PATH);
@@ -1310,7 +1436,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const state = await buildDashboardState({ activeProbe: false });
     const lines = [
       `状态: ${state.config.enabled ? (state.config.draining ? '优雅停机中(Drain)' : state.config.autoDelegate !== false ? '已开启(默认自动协同)' : '已开启(按需派单)') : '已关闭'} | 预算: ${state.config.budgetMode} | 运行中: ${state.activeRuns.length} 项 | 悬浮窗: ${state.hud.running ? '已开' : '已关'}`,
-      `额度: Codex 5h 剩 ${state.quotas.codex?.primaryWindow?.remainingPercent ?? '--'}% | CB 今日 ${state.quotas.codebuddy?.todayCalls ?? 0} 次 | OFM ${(state.quotas.ofm?.confirmedTotal || 0) - (state.quotas.ofm?.activeCooldownCount || 0)}/${state.quotas.ofm?.confirmedTotal || 0}`,
+      `额度: Codex 5h 剩 ${state.quotas.codex?.primaryWindow?.remainingPercent ?? '--'}% | CB 今日 ${state.quotas.codebuddy?.todayCalls ?? 0} 次 | OFM ${state.quotas.ofm?.readyCount ?? 0}/${state.quotas.ofm?.confirmedTotal || 0}`,
       `等效节省: 今日净省 AG ${state.efficiency.netSavedAgTokens ?? state.efficiency.todaySavedAgTokens ?? 0} tok (~${state.efficiency.todaySavedAgTurns || 0} 轮) | 近7日免费分流 ${state.efficiency.weeklyFreeCalls || 0} 次`,
     ];
     if (state.activeRuns.length > 0) {
@@ -1453,6 +1579,25 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
+
+const codexWatcher = startCodexSessionWatcher({
+  runtimeDir: DEFAULT_RUNTIME_DIR,
+  onUpdate(snapshot) {
+    let hud = {};
+    try {
+      hud = JSON.parse(fs.readFileSync(getHudSnapshotPath(), 'utf8'));
+    } catch {}
+    if (Date.parse(hud?.codexLiveUpdatedAt) > Date.parse(snapshot.updatedAt)) return;
+    writeHudSnapshot({
+      ...hud,
+      codex5hRem: snapshot.primaryWindow.remainingPercent,
+      codexWeekRem: snapshot.secondaryWindow.remainingPercent,
+      codexLiveUpdatedAt: snapshot.updatedAt,
+    });
+  },
+});
+server.onclose = () => codexWatcher.stop();
+process.once('exit', () => codexWatcher.stop());
 
 // Lightweight async startup housekeeping: reap dead locks & prune aged run directories without slowing cold start.
 const pruneTimer = setTimeout(() => {

@@ -95,7 +95,7 @@ export function shouldRedactChannel(policy, channel) {
   const p = { ...createDefaultRedactionPolicy(), ...(policy || {}) };
   if (!p.enabled) return false;
   if (p.scope === 'free-public-only') {
-    return ['ofm-kilo', 'ofm-eac', 'ofm-minimax', 'direct-kilo', 'local-ofm-gateway', 'ofm'].includes(channel);
+    return ['free-api', 'ofm-kilo', 'ofm-eac', 'ofm-minimax', 'direct-kilo', 'local-ofm-gateway', 'ofm'].includes(channel);
   }
   return true;
 }

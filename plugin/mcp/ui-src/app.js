@@ -3,10 +3,19 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
+import { esc, fmtNum, fmtSec, formatChannelWasteLine, renderHeaderCockpit } from './components/header-cockpit.js';
+import {
+  checkModelActive, cooldownTitle, evaluateRoutePipeline, fmtCooldownMmSs, renderRoutePipeline, routeCooldown,
+} from './components/route-pipeline.js';
+import {
+  bindModelMatrix, closeModelPopover, positionModelPopover, renderModelMatrix, renderModelViewToggle,
+} from './components/model-matrix.js';
+import { liveDagNodes, parseDagTicket, renderDagHistory, renderDagMonitor, renderHeartbeat } from './components/dag-monitor.js';
 
 const COMPACT_BREAKPOINT = 640;
 
 const COPY = {
+  todayLabel: '今日净省 AG 等效（估算）',
   masterOffHint: '多 Agent 协作已关闭，当前由 Antigravity 独立执行',
   codexExhaustedHint: 'Codex 5h 额度已用尽',
   ofmOfflineHint: '本机网关离线 · Kilo 直连可用',
@@ -36,6 +45,10 @@ const state = {
   quotaPolicyExpanded: false,
   showAllTraces: false,
   expandedModelId: null,
+  modelTable: false,
+  matrixModel: null,
+  latestDag: null,
+  dagHistory: null,
   openTasks: null, // Set<string> initialized lazily per density mode
   openPolicySection: null,
   codexPolicyDraft: {},
@@ -71,8 +84,9 @@ const state = {
   drag: null,
 };
 
-const app = new App({ name: 'Nagi Team Control Panel', version: '2.4.1' }, {});
+const app = new App({ name: 'Nagi Team Control Panel', version: '2.5.1' }, {});
 let toastTimer = null;
+let lastCockpitSnapshot;
 
 function isCompactView() {
   if (state.densityOverride === 'compact') return true;
@@ -89,51 +103,6 @@ function toast(msg) {
   toastTimer = setTimeout(() => el.classList.remove('show'), 2400);
 }
 
-function esc(v) {
-  return String(v ?? '')
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
-}
-
-function fmtNum(n) {
-  const v = Number(n || 0);
-  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
-  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}K`;
-  return String(v);
-}
-
-function fmtSec(ms) {
-  if (ms == null || !(Number(ms) > 0)) return '-';
-  return `${(Number(ms) / 1000).toFixed(1)}s`;
-}
-
-function fmtCooldownMmSs(sec) {
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-}
-
-function fmtReset(iso, hint) {
-  if (!iso) return hint || '未知';
-  const ms = Date.parse(iso) - Date.now();
-  const d = new Date(iso);
-  const hhmm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  if (ms <= 0) return `已重置 (${hhmm})`;
-  const mins = Math.ceil(ms / 60000);
-  if (mins < 60) return `${mins}m (${hhmm})`;
-  const hrs = Math.floor(mins / 60);
-  const rem = mins % 60;
-  if (hrs < 24) return `${hrs}h${rem}m (${hhmm})`;
-  const days = Math.floor(hrs / 24);
-  return `${days}天${hrs % 24}h`;
-}
-
-function findModel(id) {
-  return state.data?.config?.models?.find((m) => m.id === id) || null;
-}
-
 function getHealthScore(routeId) {
   const entry = state.data?.health?.routes?.[routeId];
   if (!entry) return null;
@@ -147,38 +116,7 @@ function getHealthScore(routeId) {
 }
 
 function getCooldown(routeId) {
-  const entry = state.data?.health?.routes?.[routeId];
-  if (!entry?.cooldownUntil) return null;
-  const remMs = Date.parse(entry.cooldownUntil) - Date.now();
-  if (Number.isNaN(remMs) || remMs <= 0) return null;
-  return {
-    reason: entry.lastCategory || 'cooldown',
-    remainingSec: Math.ceil(remMs / 1000),
-    untilIso: entry.cooldownUntil,
-  };
-}
-
-function checkModelActive(config, model, overrides = {}) {
-  const masterEnabled = overrides.enabled ?? config.enabled;
-  if (!masterEnabled) return { active: false, reason: '总开关关闭' };
-  const ch = config.channels?.[model.channel];
-  const disabledChannels = new Set(overrides.disabledChannels || []);
-  if ((ch && !ch.enabled) || disabledChannels.has(model.channel)) {
-    return { active: false, reason: '渠道关闭' };
-  }
-  if (!model.enabled) return { active: false, reason: '已停用' };
-  const budgetMode = overrides.budgetMode ?? config.budgetMode;
-  if (budgetMode === 'free-only' && !model.free) return { active: false, reason: '零费用过滤' };
-  if (budgetMode === 'low-cost' && !model.free && (model.multiplier == null || model.multiplier > 0.35)) {
-    return { active: false, reason: '低倍率过滤' };
-  }
-  if (
-    overrides.ofmGatewayOnline === false &&
-    (model.channel === 'ofm-eac' || model.channel === 'ofm-minimax')
-  ) {
-    return { active: false, reason: '需本机网关', gatewayBlocked: true };
-  }
-  return { active: true };
+  return routeCooldown(state.data?.health?.routes?.[routeId]);
 }
 
 function getSimOverrides() {
@@ -201,83 +139,8 @@ function getSimOverrides() {
   return { label: null, ofmGatewayOnline: gwOffline ? false : undefined };
 }
 
-function resolveTaskBudgetClient(config, task, overrides = {}) {
-  let baseMode;
-  if (overrides.budgetMode) baseMode = overrides.budgetMode;
-  else if (task?.budgetPolicy && task.budgetPolicy !== 'inherit') baseMode = task.budgetPolicy;
-  else baseMode = config?.budgetMode || 'all';
-
-  const quotaState = state.data?.quotaState;
-  const downgradeOn = Boolean(overrides.forceSoftCap || quotaState?.downgradeActive);
-  const downgradeTarget = quotaState?.downgradeTarget || config?.quotaPolicy?.downgradeTarget || 'free-only';
-  let effectiveMode = baseMode;
-  let softCapDowngraded = false;
-  if (downgradeOn && !task?.isCore) {
-    const rank = { 'free-only': 0, 'low-cost': 1, all: 2 };
-    if ((rank[downgradeTarget] ?? 0) < (rank[baseMode] ?? 2)) {
-      effectiveMode = downgradeTarget;
-      softCapDowngraded = true;
-    }
-  }
-  return { baseMode, effectiveMode, softCapDowngraded };
-}
-
 function evaluateTaskClient(config, task, overrides = {}) {
-  const resolved = resolveTaskBudgetClient(config, task, overrides);
-  const effOverrides = { ...overrides, budgetMode: resolved.effectiveMode };
-  let effectiveIndex = -1;
-  let effectiveRoute = null;
-  const nodes = (task.chain || []).map((routeId, idx) => {
-    const m = findModel(routeId);
-    const act = m ? checkModelActive(config, m, effOverrides) : { active: true };
-    if (!act.active) {
-      return {
-        routeId,
-        index: idx,
-        model: m,
-        status: act.gatewayBlocked ? 'gateway-offline' : 'disabled',
-        reason: resolved.softCapDowngraded && /过滤/.test(act.reason) ? `软上限 · ${act.reason}` : act.reason,
-        isEffectivePrimary: false,
-      };
-    }
-    const cd = getCooldown(routeId);
-    if (cd) {
-      return {
-        routeId,
-        index: idx,
-        model: m,
-        status: 'cooling-down',
-        reason: `冷却 ${fmtCooldownMmSs(cd.remainingSec)}`,
-        cooldown: cd,
-        isEffectivePrimary: false,
-      };
-    }
-    const isFirst = effectiveIndex === -1;
-    if (isFirst) {
-      effectiveIndex = idx;
-      effectiveRoute = routeId;
-    }
-    return {
-      routeId,
-      index: idx,
-      model: m,
-      status: isFirst ? 'effective' : 'backup-ready',
-      reason: isFirst ? '生效 #1' : '备选',
-      isEffectivePrimary: isFirst,
-    };
-  });
-
-  const allBlocked = effectiveRoute === null;
-  const fallbackTriggered = !allBlocked && effectiveIndex > 0;
-  return {
-    effectiveRoute,
-    effectiveIndex,
-    effectiveBudgetMode: resolved.effectiveMode,
-    softCapDowngraded: resolved.softCapDowngraded,
-    fallbackTriggered,
-    allBlocked,
-    nodes,
-  };
+  return evaluateRoutePipeline(config, task, overrides, state.data);
 }
 
 /* ==================== Server Tool Calls ==================== */
@@ -401,11 +264,46 @@ async function refreshQuotas() {
   }
 }
 
+function toggleCheckinPanel(open) {
+  const panel = document.getElementById('cbCheckinPanel');
+  if (!panel) return;
+  panel.hidden = !(open ?? panel.hidden);
+  document.getElementById('btnCbCheckin').setAttribute('aria-expanded', String(!panel.hidden));
+}
+
+async function updateCbAccount(op, payload) {
+  if (state.saving || inFlightMutations) return;
+  if (op === 'capture_cb_account') {
+    const accounts = state.data.quotas.codebuddy.accounts || [];
+    let index = 1;
+    while (accounts.some(a => a.label === `账号${index}`)) index++;
+    payload = { slotId: `cb_${crypto.getRandomValues(new Uint32Array(2)).join('_')}`, label: `账号${index}` };
+  }
+  return enqueueMutation(async () => {
+    state.saving = true;
+    let message;
+    try {
+      const res = await callTool('nagi_registry_ops', { op, payload }, { isMutation: true });
+      const captured = res.structuredContent?.lastCbAccountOp;
+      message = captured ? `${captured.deduplicated ? '已刷新快照' : '已捕获'} · ${captured.label}`
+        : res.content?.[0]?.text || '账号已更新';
+    } catch (err) {
+      toast(`账号操作失败：${err.message || err}`);
+      return;
+    } finally {
+      state.saving = false;
+    }
+    render();
+    if (op.startsWith('cb_checkin_')) toggleCheckinPanel(true);
+    toast(message);
+  });
+}
+
 async function resetHealth(route = '') {
   try {
     await callTool('nagi_registry_ops', { op: 'reset_health', payload: route ? { route } : { all: true } });
-    toast(route ? `已解封 ${route}` : '已清除全部冷却');
     render();
+    toast(route ? `已解封 ${route}` : '已清除全部冷却');
   } catch (err) {
     toast(`清除失败：${err.message || err}`);
   }
@@ -414,15 +312,17 @@ async function resetHealth(route = '') {
 async function probeModel(route) {
   state.probingRoute = route;
   render();
+  let message;
   try {
     const res = await callTool('nagi_registry_ops', { op: 'probe_model', payload: { route } });
     const p = res?.structuredContent?.lastProbe;
-    toast(p?.ok ? `连通正常 (${p.durationMs || 0}ms)` : `探测未通过：${p?.detail || '未知'}`);
+    message = p?.ok ? `连通正常${p.durationMs == null ? '' : ` (${p.durationMs}ms)`}` : `探测未通过：${p?.detail || '未知'}`;
   } catch (err) {
-    toast(`探测异常：${err.message || err}`);
+    message = `探测异常：${err.message || err}`;
   } finally {
     state.probingRoute = null;
     render();
+    toast(message);
   }
 }
 
@@ -741,7 +641,7 @@ function initOpenTasksIfNeeded(evals) {
 }
 
 function initArenaRoutesIfNeeded() {
-  const models = state.data?.config?.models || [];
+  const models = (state.data?.config?.models || []).filter(m => m.channel !== 'free-api');
   if (models.length < 2) return;
   const activeModels = models.filter((m) => checkModelActive(state.data.config, m).active);
   const pool = activeModels.length >= 2 ? activeModels : models;
@@ -769,9 +669,42 @@ function renderLatencyPill(routeId) {
   return `<span class="pill ${cls} num" title="近 ${lat.sampleCount} 次实测${lat.avgTtftMs != null ? ` · 首字 ${fmtSec(lat.avgTtftMs)}` : ''}">${fmtSec(lat.avgDurationMs)}</span>`;
 }
 
+async function toggleDagHistory() {
+  const trace = state.latestDag;
+  if (!trace) return;
+  if (state.dagHistory?.id === trace.runId) {
+    state.dagHistory = null;
+    render();
+    return;
+  }
+  const history = state.dagHistory = {
+    id: trace.runId,
+    nodes: trace.nodes || (trace.attempts || []).filter(a => a.route).map(a => ({ ...a, id: a.route.split(':')[0] })),
+    loading: !trace.nodes?.length,
+  };
+  render();
+  if (!history.loading) return;
+  try {
+    // This response is a ticket, not a dashboard snapshot.
+    const result = await invokeServerTool('nagi_read_result', { runId: trace.runId, maxChars: 500 });
+    const nodes = parseDagTicket(result?.structuredContent?.ticketText);
+    if (nodes.length) history.nodes = nodes;
+  } catch {
+    // Expired tickets still have per-node outcomes in the aggregate trace.
+  } finally {
+    history.loading = false;
+    if (state.dagHistory === history) render();
+  }
+}
+
 function renderActiveRunsBar() {
   const runs = state.data?.activeRuns || [];
-  if (runs.length === 0) return '';
+  const traces = state.data.traces || [];
+  state.latestDag = traces.find(t => t.channel === 'dag') || state.latestDag;
+  const history = renderDagHistory(state.latestDag, state.dagHistory);
+  if (runs.length === 0) return history;
+  const graphs = runs.filter(r => r.channel === 'dag').map(batch =>
+    renderDagMonitor({ ...batch, nodes: liveDagNodes(batch, runs, traces) })).join('');
   const expanded = state.activeRunsExpanded !== false;
   return `
     <div class="active-runs-bar" id="activeRunsBar">
@@ -787,7 +720,7 @@ function renderActiveRunsBar() {
       </div>
       ${
         expanded
-          ? `<div class="active-runs-list">
+          ? `${graphs}<div class="active-runs-list">
               ${runs
                 .map((r) => {
                   const sec = Math.max(0, Math.floor((Date.now() - Date.parse(r.startedAt || Date.now())) / 1000));
@@ -796,7 +729,7 @@ function renderActiveRunsBar() {
                   return `
                     <div class="run-capsule" data-run-id="${esc(r.runId)}">
                       <div class="run-capsule-left">
-                        <span class="dot ${isGrace ? 'warn' : 'info'}"></span>
+                        ${renderHeartbeat(r)}
                         <strong class="truncate">${esc(r.taskLabel || '子任务')}</strong>
                         <span class="pill muted truncate">${esc(shortModel)}</span>
                         <span class="pill ${isGrace ? 'warn' : 'info'}">${esc(r.phase || '执行中')}${r.totalCandidates > 1 ? ` ${r.attemptIndex}/${r.totalCandidates}` : ''}</span>
@@ -812,7 +745,7 @@ function renderActiveRunsBar() {
             </div>`
           : ''
       }
-    </div>
+    </div>${history}
   `;
 }
 
@@ -983,9 +916,11 @@ function renderTraceItems(traces, { compact = false, limit = 10 } = {}) {
           const netSaved = t.savings?.netSavedAgTokens ?? t.savings?.savedAgTokens ?? 0;
           const cachedInputTokens = t.savings?.cachedInputTokens;
           const cacheNote = cachedInputTokens > 0 ? ` · 含缓存 ${fmtNum(cachedInputTokens)} tok，已按 10% 折算去水分` : '';
+          const waste = t.savings?.wastedChannelSummary || (t.savings?.wastedByChannel &&
+            formatChannelWasteLine(t.savings.wastedByChannel, t.savings.agOrchestrationLossTokens, t.savings.wastedCalls));
           const tags = [
             netSaved > 0 ? `<span class="pill ok num" title="子代理费用 ${esc(t.savings.subagentCostLabel || '')}${cacheNote}">净省AG ${fmtNum(netSaved)}</span>` : '',
-            !t.ok && t.savings?.wastedChannelSummary ? `<span class="pill warn num">损耗 ${esc(t.savings.wastedChannelSummary)}</span>` : '',
+            !t.ok && waste ? `<span class="pill warn num">损耗 ${esc(waste)}</span>` : '',
             t.graceExtended ? '<span class="pill info">软超时续期</span>' : '',
             t.redactedCount > 0 ? `<span class="pill ok">脱敏 ${t.redactedCount}</span>` : '',
             t.contextAction === 'sliced'
@@ -1103,133 +1038,25 @@ function renderScanWizard() {
 
 /* ==================== Tab 1: Quotas / Overview ==================== */
 
-function formatChannelWasteLine(byChannel, agLossTokens, fallbackCalls) {
-  const { codex, codebuddy, free, account } = byChannel ?? {};
-  const parts = [];
-  if (codex && (codex.calls > 0 || codex.quotaDeltaPct > 0)) {
-    const quota = codex.quotaDeltaPct > 0 ? ` 5h -${codex.quotaDeltaPct}%` : '';
-    parts.push(`Codex${quota} (${codex.calls ?? 0}次)`);
-  }
-  if (codebuddy && (codebuddy.calls > 0 || codebuddy.credits > 0)) {
-    parts.push(`CB ${fmtNum(codebuddy.credits)}积分 (${codebuddy.calls ?? 0}次)`);
-  }
-  if (free?.calls > 0) parts.push(`免费池 ${free.calls}次(仅耗时)`);
-  if (account?.calls > 0) parts.push(`MiniMax账号 ${account.calls}次`);
-  if (parts.length === 0) parts.push(fallbackCalls > 0 ? `失败 ${fallbackCalls}次` : '子代理零损耗');
-  if (agLossTokens > 0) parts.push(`AG编排 -${fmtNum(agLossTokens)} tok`);
-  return parts.join(' · ');
-}
-
-function renderNetRoi(eff) {
-  const fmtSigned = (n) => {
-    const v = Number(n || 0);
-    if (v < 0) return `-${fmtNum(Math.abs(v))}`;
-    return fmtNum(v);
-  };
-  return [
-    ['今日', eff.signedNetSavedAgTokens ?? eff.netSavedAgTokens, eff.todayWastedByChannel, eff.todayAgLossTokens, eff.todayWastedCalls, eff.effectiveYieldPct],
-    ['近 7 日', eff.weeklySignedNetSavedAgTokens ?? eff.weeklyNetSavedAgTokens, eff.weeklyWastedByChannel, eff.weeklyAgLossTokens, eff.weeklyWastedCalls, eff.weeklyEffectiveYieldPct],
-  ].map(([period, saved, byChannel, agLossTokens, calls, yieldPct]) => {
-    const isNeg = Number(saved || 0) < 0;
-    return `
-    <div class="kpi-tile roi-tile">
-      <div class="kpi-label">${period}净省 AG · 有效产出率</div>
-      <strong class="num" style="${isNeg ? 'color:var(--danger)' : ''}">${fmtSigned(saved)} tok · ${fmtNum(yieldPct)}%</strong>
-      <div class="kpi-sub num">${esc(formatChannelWasteLine(byChannel, agLossTokens, calls))}</div>
-    </div>
-  `;
-  }).join('');
-}
-
 function renderQuotasTab() {
-  const { quotas, config } = state.data;
-  const eff = state.data.efficiency || {
-    weeklyTotalCalls: 0,
-    weeklyFreeCalls: 0,
-    freeSharePct: 0,
-    estimatedCreditsSaved: 0,
-    avgDurationMs: null,
-    avgTtftMs: null,
-    fastestModel: null,
-  };
-  const cx = quotas.codex;
-  const cb = quotas.codebuddy;
-  const ofm = quotas.ofm;
-  const qState = state.data.quotaState;
-  const todayNetSaved = eff.netSavedAgTokens ?? eff.todaySavedAgTokens ?? 0;
-  const latestRun = eff.latestRunSavings;
-  const latestRunNetSaved = latestRun?.netSavedAgTokens ?? latestRun?.savedAgTokens;
-  const latestRunCacheTitle = latestRun?.cachedInputTokens > 0
-    ? ` title="含缓存 ${fmtNum(latestRun.cachedInputTokens)} tok，已按 10% 折算去水分"`
-    : '';
+  const { quotas, config, quotaState: qState, traces = [] } = state.data;
+  // The HUD calls this timestamp codexLiveUpdatedAt. The panel receives lastSnapshotAt.
+  const codexLiveUpdatedAt = state.data.codexLiveUpdatedAt ?? quotas.codex.codexLiveUpdatedAt ?? quotas.codex.lastSnapshotAt;
+  const pulse = Boolean(codexLiveUpdatedAt && lastCockpitSnapshot !== undefined && lastCockpitSnapshot !== codexLiveUpdatedAt);
+  lastCockpitSnapshot = codexLiveUpdatedAt;
+  const compact = isCompactView();
+  const cockpit = renderHeaderCockpit(state.data, { compact, pulse, todayLabel: COPY.todayLabel });
 
-  const cx5 = cx.primaryWindow.usedPercent ?? 0;
-  const cx5Rem = cx.primaryWindow.remainingPercent;
-  const cxW = cx.secondaryWindow.usedPercent ?? 0;
-  const cxWRem = cx.secondaryWindow.remainingPercent;
-  const cx5Class = cx5 >= 95 ? 'danger' : cx5 >= 75 ? 'warn' : '';
-  const cxWClass = cxW >= 90 ? 'danger' : cxW >= 70 ? 'warn' : '';
-  const ofmReady = ofm.confirmedTotal - ofm.activeCooldownCount;
-  const ofmPct = ofm.confirmedTotal > 0 ? Math.round((ofmReady / ofm.confirmedTotal) * 100) : 100;
-  const cbFreePct = cb.totalCalls > 0 ? Math.round((cb.freeCalls / cb.totalCalls) * 100) : 100;
-
-  /* ---- COMPACT SIDEBAR OVERVIEW ---- */
-  if (isCompactView()) {
-    const cxDot = !config.channels.codex.enabled ? 'muted' : cx.status === 'exhausted' ? 'danger' : cx.status === 'cooling-down' ? 'warn' : 'ok';
-    const cbDot = !config.channels.codebuddy.enabled ? 'muted' : cb.authenticated ? 'ok' : 'danger';
-    const ofmDot = ofm.gatewayOnline === true ? 'ok' : ofm.gatewayOnline === false ? 'info' : 'muted';
-    const traces = state.data.traces || [];
-
+  if (compact) {
     return `
-      <div class="card tight" style="margin-bottom:8px">
-        <div class="quota-compact-list">
-          <div class="quota-compact-row">
-            <div class="quota-compact-main">
-              <span class="dot ${cxDot}"></span>
-              <strong>Codex</strong>
-              <span class="muted num" style="margin-left:auto">5h 剩 <strong>${cx5Rem != null ? `${cx5Rem}%` : '--'}</strong> · 周 ${cxWRem != null ? `${cxWRem}%` : '--'}</span>
-            </div>
-            <div class="meter thin"><div class="meter-fill ${cx5Class}" style="width:${cx5}%"></div></div>
-          </div>
-
-          <div class="quota-compact-row">
-            <div class="quota-compact-main">
-              <span class="dot ${cbDot}"></span>
-              <strong>CodeBuddy</strong>
-              <span class="muted num" style="margin-left:auto">今日 <strong>${cb.todayCalls}</strong> 次 · 免费 ${cbFreePct}%</span>
-            </div>
-            <div class="meter thin"><div class="meter-fill" style="width:${cbFreePct}%"></div></div>
-          </div>
-
-          <div class="quota-compact-row">
-            <div class="quota-compact-main">
-              <span class="dot ${ofmDot}"></span>
-              <strong>DSH OFM</strong>
-              <span class="muted num" style="margin-left:auto"><strong>${ofmReady}/${ofm.confirmedTotal}</strong> · ${ofm.gatewayOnline === true ? '网关在线' : 'Kilo直连'}</span>
-            </div>
-            <div class="meter thin"><div class="meter-fill ${ofmPct < 60 ? 'warn' : ''}" style="width:${ofmPct}%"></div></div>
-          </div>
-        </div>
-      </div>
-
-      <div class="kpi-mini-strip" id="efficiencyKpiCard">
-        <div class="kpi-mini-item">
-          <span class="kpi-label">今日净省 AG 等效（估算）</span>
-          <strong class="num" style="color:var(--ok)">${fmtNum(todayNetSaved)} tok · ~${eff.todaySavedAgTurns || 0}轮</strong>
-        </div>
-        <div class="kpi-mini-item">
-          <span class="kpi-label">${latestRun ? '上次子代理消耗 / 净省AG' : '7日免费分流'}</span>
-          <strong class="num truncate"${latestRunCacheTitle}>${latestRun ? `${esc(latestRun.subagentCostLabel)} / ${fmtNum(latestRunNetSaved)}` : `${eff.weeklyFreeCalls}/${eff.weeklyTotalCalls} (${eff.freeSharePct}%)`}</strong>
-        </div>
-        ${renderNetRoi(eff)}
-      </div>
+      ${cockpit}
 
       <div class="card tight" style="margin-bottom:8px">
         <div class="collapsible-head">
           <div style="display:flex;align-items:center;gap:6px;min-width:0">
             <span class="dot ${qState?.downgradeActive ? 'warn' : config.quotaPolicy?.enabled ? 'ok' : 'muted'}"></span>
             <strong style="font-size:12px">软上限自动降级</strong>
-            <span class="muted num">${qState?.downgradeActive ? '已降级' : `CB积分 ${qState?.dailyCredits ?? 0}/${config.quotaPolicy?.dailyCreditsCap ?? 50}`}</span>
+            <span class="muted num">${qState?.downgradeActive ? '已降级' : `CB积分 ${esc(qState?.dailyCredits ?? 0)}/${esc(config.quotaPolicy?.dailyCreditsCap ?? 50)}`}</span>
           </div>
           <label class="switch-wrap" id="toggleQuotaPolicy">
             <span class="switch sm ${config.quotaPolicy?.enabled ? 'on' : ''}"></span>
@@ -1248,123 +1075,11 @@ function renderQuotasTab() {
   }
 
   /* ---- DETAILED GLOBAL OVERVIEW ---- */
-  const cxPill = !config.channels.codex.enabled
-    ? '<span class="pill muted">已关闭</span>'
-    : cx.status === 'exhausted'
-      ? '<span class="pill danger">5h 耗尽</span>'
-      : cx.status === 'cooling-down'
-        ? '<span class="pill warn">冷却中</span>'
-        : '<span class="pill ok">就绪</span>';
-
-  const ofmPill =
-    ofm.gatewayOnline === true
-      ? `<span class="pill ok">在线 (${ofm.gatewayModelCount})</span>`
-      : ofm.gatewayOnline === false
-        ? '<span class="pill info">Kilo 直连</span>'
-        : '<span class="pill muted">本地快照</span>';
-
   const qpOpen = state.quotaPolicyExpanded || Boolean(qState?.downgradeActive);
-  const traces = state.data.traces || [];
   const traceLimit = state.showAllTraces ? 10 : 5;
 
   return `
-    <div class="kpi-card" id="efficiencyKpiCard">
-      <div class="card-head" style="margin-bottom:8px">
-        <h3 class="card-title">本周省钱 & 提速战报</h3>
-        <span class="muted num">近 7 天 · 免费占比 ${eff.freeSharePct}%</span>
-      </div>
-      <div class="kpi-grid">
-        <div class="kpi-tile">
-          <div class="kpi-label">免费档分流 (7日)</div>
-          <div class="kpi-value ok num">${eff.weeklyFreeCalls} <span class="muted">/ ${eff.weeklyTotalCalls}</span></div>
-        </div>
-        <div class="kpi-tile">
-          <div class="kpi-label">今日净省 AG 等效（估算）</div>
-          <div class="kpi-value ok num">${fmtNum(todayNetSaved)} <span class="muted">tok</span></div>
-          <div class="kpi-sub num">~${eff.todaySavedAgTurns || 0} 轮 · 免费分流替CB省 ~${eff.estimatedCreditsSaved} 积分</div>
-        </div>
-        <div class="kpi-tile">
-          <div class="kpi-label">上次子代理消耗 / 净省AG</div>
-          <div class="kpi-value info num" style="font-size:13.5px">${latestRun ? esc(latestRun.subagentCostLabel) : '-'}</div>
-          <div class="kpi-sub num"${latestRunCacheTitle}>${latestRun ? `净省 AG ${fmtNum(latestRunNetSaved)} tok (~${latestRun.savedAgTurns}轮)` : '待产生派单'}</div>
-        </div>
-        <div class="kpi-tile">
-          <div class="kpi-label">首字 / 均耗时</div>
-          <div class="kpi-value num" style="font-size:15px">${eff.avgTtftMs != null ? fmtSec(eff.avgTtftMs) : '-'} / ${fmtSec(eff.avgDurationMs)}</div>
-          <div class="kpi-sub truncate">${eff.fastestModel ? `最快 ${esc(eff.fastestModel.label)}` : ''}</div>
-        </div>
-      </div>
-      <div class="kpi-grid roi-grid">${renderNetRoi(eff)}</div>
-    </div>
-
-    <div class="grid-3">
-      <div class="card">
-        <div class="card-head">
-          <h3 class="card-title">Codex CLI <span class="muted">${esc(cx.planType)}</span></h3>
-          ${cxPill}
-        </div>
-        <div class="meter-row">
-          <div class="meter-head">
-            <span>5h 窗口</span>
-            <strong class="num">${cx5Rem != null ? `剩 ${cx5Rem}%` : '--'}</strong>
-          </div>
-          <div class="meter"><div class="meter-fill ${cx5Class}" style="width:${cx5}%"></div></div>
-          <div class="muted num" style="margin-top:3px">重置 ${esc(fmtReset(cx.primaryWindow.resetsAt, cx.primaryWindow.resetHint))}</div>
-        </div>
-        <div class="meter-row" style="margin-bottom:4px">
-          <div class="meter-head">
-            <span>周限额</span>
-            <strong class="num">${cxWRem != null ? `剩 ${cxWRem}%` : '--'}</strong>
-          </div>
-          <div class="meter"><div class="meter-fill ${cxWClass}" style="width:${cxW}%"></div></div>
-          <div class="muted num" style="margin-top:3px">重置 ${esc(fmtReset(cx.secondaryWindow.resetsAt))}</div>
-        </div>
-        <div class="kv-grid">
-          <div><div class="kv-label">额外 Credits</div><div class="kv-val num">${esc(cx.credits?.balance ?? '0')}</div></div>
-          <div><div class="kv-label">最近 Token</div><div class="kv-val num">${fmtNum(cx.latestSessionTokens)}</div></div>
-        </div>
-      </div>
-
-      <div class="card" title="${esc(cb.note || '')}">
-        <div class="card-head">
-          <h3 class="card-title">CodeBuddy CLI</h3>
-          ${!config.channels.codebuddy.enabled ? '<span class="pill muted">已关闭</span>' : cb.authenticated ? '<span class="pill ok">已登录</span>' : '<span class="pill danger">待登录</span>'}
-        </div>
-        <div class="meter-row">
-          <div class="meter-head">
-            <span>免费档占比</span>
-            <strong class="num">${cb.totalCalls > 0 ? `${cbFreePct}%` : '无记录'}</strong>
-          </div>
-          <div class="meter"><div class="meter-fill" style="width:${cbFreePct}%"></div></div>
-        </div>
-        <div class="kv-grid">
-          <div><div class="kv-label">今日 / 累计</div><div class="kv-val num">${cb.todayCalls} / ${cb.totalCalls}</div></div>
-          <div><div class="kv-label">估算积分</div><div class="kv-val num">${cb.estimatedCredits}</div></div>
-          <div><div class="kv-label">累计 Token</div><div class="kv-val num">${fmtNum(cb.inputTokens + cb.outputTokens)}</div></div>
-          <div><div class="kv-label">冷却路线</div><div class="kv-val num">${cb.activeCooldownCount}</div></div>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h3 class="card-title">DSH Our Free Model</h3>
-          ${ofmPill}
-        </div>
-        <div class="meter-row">
-          <div class="meter-head">
-            <span>白名单可用</span>
-            <strong class="num">${ofmReady} / ${ofm.confirmedTotal}</strong>
-          </div>
-          <div class="meter"><div class="meter-fill ${ofmPct < 60 ? 'warn' : ''}" style="width:${ofmPct}%"></div></div>
-        </div>
-        <div class="kv-grid">
-          <div><div class="kv-label">Kilo / EAC / MM</div><div class="kv-val num">${ofm.kiloConfirmed} / ${ofm.eacConfirmed} / ${ofm.minimaxConfirmed}</div></div>
-          <div><div class="kv-label">DSH 请求</div><div class="kv-val num">${ofm.dshStatsRequests} (败 ${ofm.dshStatsFailed})</div></div>
-          <div><div class="kv-label">DSH 今日 Token</div><div class="kv-val num">${fmtNum(ofm.dshTodayTokens)}</div></div>
-          <div><div class="kv-label">Nagi 派单</div><div class="kv-val num">${ofm.nagiDispatchCalls}</div></div>
-        </div>
-      </div>
-    </div>
+    ${cockpit}
 
     <div class="card" style="margin-top:12px">
       <div class="collapsible-head">
@@ -1375,7 +1090,7 @@ function renderQuotasTab() {
             ${
               qState?.downgradeActive
                 ? `已触发：${esc((qState.triggers || []).join('；'))}`
-                : `CB积分 今日 ${qState?.dailyCredits ?? 0}/${config.quotaPolicy?.dailyCreditsCap ?? 50} · 7日 ${qState?.weeklyCredits ?? 0}/${config.quotaPolicy?.weeklyCreditsCap ?? 200} · Codex 剩 ${qState?.codexRemainingPct ?? '--'}%`
+                : `CB积分 今日 ${esc(qState?.dailyCredits ?? 0)}/${esc(config.quotaPolicy?.dailyCreditsCap ?? 50)} · 7日 ${esc(qState?.weeklyCredits ?? 0)}/${esc(config.quotaPolicy?.weeklyCreditsCap ?? 200)} · Codex 剩 ${esc(qState?.codexRemainingPct ?? '--')}%`
             }
           </span>
         </div>
@@ -1430,6 +1145,28 @@ function renderQuotasTab() {
 
 /* ==================== Tab 2: Agents / Models ==================== */
 
+function renderFreeApi(config, summary) {
+  if (!summary) return '';
+  const active = config.channels['free-api']?.enabled;
+  return `<section class="card free-api-card">
+    <div class="card-head">
+      <h3 class="card-title">第三方免费 API 渠道（直连）</h3>
+      <button class="switch sm ${active ? 'on' : ''}" role="switch" aria-checked="${!!active}"
+        aria-label="第三方免费 API 总开关" data-toggle-channel="free-api"></button>
+    </div>
+    <div class="muted">已检测到 ${summary.configuredCount} 个 Key · 仅文本，启用后可加入任务链。免费额度以服务商为准。</div>
+    <div class="free-api-grid">${summary.providers.map(p => {
+      const provider = config.freeApiProviders.find(item => item.id === p.id);
+      return `<div class="free-api-item" title="${esc(p.modelId)}">
+        <div><strong>${esc(p.label)}</strong><code>${esc(provider.apiKeyEnv)}</code></div>
+        <span class="pill ${p.configured ? 'ok' : 'muted'}">${p.configured ? '已配置' : '未配置'}</span>
+        <button class="switch sm ${provider.enabled ? 'on' : ''}" role="switch" aria-checked="${provider.enabled}"
+          aria-label="启用 ${esc(p.label)}" data-free-api-provider="${esc(p.id)}"></button>
+      </div>`;
+    }).join('')}</div>
+  </section>`;
+}
+
 function renderAgentsTab() {
   initOpenChannelsIfNeeded();
   const { config, quotas } = state.data;
@@ -1437,16 +1174,18 @@ function renderAgentsTab() {
   const q = state.search.trim().toLowerCase();
   const forceOpenAll = Boolean(q || state.agentFilter !== 'all');
 
-  const channelsHtml = Object.values(config.channels)
+  const filtered = config.models.filter((m) => {
+    if (q && !`${m.label} ${m.modelId} ${m.notes} ${(m.tags || []).join(' ')}`.toLowerCase().includes(q)) return false;
+    if (state.agentFilter === 'enabled' && !checkModelActive(config, m).active) return false;
+    if (state.agentFilter === 'free' && !m.free) return false;
+    if (state.agentFilter === 'cooling' && !getCooldown(m.id)) return false;
+    return true;
+  });
+  const channelsHtml = !state.modelTable ? renderModelMatrix(state.data, {
+    models: filtered, selected: state.matrixModel, probingRoute: state.probingRoute,
+  }) : Object.values(config.channels)
     .map((ch) => {
-      const models = config.models.filter((m) => {
-        if (m.channel !== ch.id) return false;
-        if (q && !`${m.label} ${m.modelId} ${m.notes} ${(m.tags || []).join(' ')}`.toLowerCase().includes(q)) return false;
-        if (state.agentFilter === 'enabled' && !checkModelActive(config, m).active) return false;
-        if (state.agentFilter === 'free' && !m.free) return false;
-        if (state.agentFilter === 'cooling' && !getCooldown(m.id)) return false;
-        return true;
-      });
+      const models = filtered.filter(m => m.channel === ch.id);
       if (models.length === 0 && forceOpenAll) return '';
 
       const allChModels = config.models.filter((m) => m.channel === ch.id);
@@ -1476,7 +1215,7 @@ function renderAgentsTab() {
                 const act = checkModelActive(config, m);
                 const cd = getCooldown(m.id);
                 const hs = getHealthScore(m.id);
-                const canProbe = m.channel !== 'codex';
+                const canProbe = m.channel !== 'codex' && m.channel !== 'free-api';
 
                 if (compact) {
                   const dotCls = !act.active ? 'muted' : cd ? 'warn' : hs?.needsRecheck ? 'danger' : 'ok';
@@ -1561,6 +1300,7 @@ function renderAgentsTab() {
   return `
     <div class="toolbar">
       <div class="toolbar-group" style="flex:1;min-width:0">
+        ${renderModelViewToggle(state.modelTable)}
         <input class="input" id="agentSearch" style="${compact ? 'width:100%' : 'width:200px'}" placeholder="搜索模型…" value="${esc(state.search)}" />
         <div class="seg ${compact ? 'sm full' : ''}">
           ${[
@@ -1579,12 +1319,13 @@ function renderAgentsTab() {
           : `<div class="toolbar-group">
               <button class="btn xs" id="btnSyncCodexModels" ${state.syncingCodex ? 'disabled' : ''}>${state.syncingCodex ? '同步中…' : '同步 Codex 目录'}</button>
               <button class="btn xs primary" id="btnScanOfmModels" ${state.scanningOfm ? 'disabled' : ''}>${state.scanningOfm ? '扫描中…' : '扫描新免费模型'}</button>
-              <button class="btn xs ghost" id="btnExpandAllCh">全展开</button>
-              <button class="btn xs ghost" id="btnCollapseAllCh">全收起</button>
+              ${state.modelTable ? `<button class="btn xs ghost" id="btnExpandAllCh">全展开</button>
+              <button class="btn xs ghost" id="btnCollapseAllCh">全收起</button>` : ''}
             </div>`
       }
     </div>
     ${renderScanWizard()}
+    ${renderFreeApi(config, quotas.freeApi)}
     ${channelsHtml || '<div class="card muted">无匹配子模型</div>'}
   `;
 }
@@ -1615,50 +1356,9 @@ function renderTasksTab() {
       const hintCount = (rh.keywords?.length || 0) + (rh.fileGlobs?.length || 0) + (rh.attachTypes?.length || 0);
       const isEditingHints = state.editingHintTaskIdx === tIdx;
 
-      const chainHtml = `
-        <div class="chain-list" data-chain-task="${tIdx}">
-          ${ev.nodes
-            .map((node, cIdx) => {
-              const m = node.model;
-              const itemCls =
-                node.status === 'effective'
-                  ? 'is-effective'
-                  : node.status === 'cooling-down'
-                    ? 'is-cooling'
-                    : node.status === 'disabled' || node.status === 'gateway-offline'
-                      ? 'is-blocked'
-                      : '';
-              const isStruck = node.status === 'disabled' || node.status === 'gateway-offline' || node.status === 'cooling-down';
-              const rankCls = node.isEffectivePrimary ? 'effective' : cIdx === 0 ? 'first' : '';
-
-              let statusBadge = '';
-              if (node.isEffectivePrimary) statusBadge = '<span class="pill ok">生效</span>';
-              else if (node.status === 'cooling-down') statusBadge = `<span class="pill warn num">${esc(node.reason)}</span>`;
-              else if (node.status === 'disabled' || node.status === 'gateway-offline') statusBadge = `<span class="pill danger">${esc(node.reason)}</span>`;
-
-              return `
-                ${cIdx > 0 ? '<div class="chain-arrow" aria-hidden="true">↓</div>' : ''}
-                <div class="chain-item ${itemCls}" draggable="true" data-drag-task="${tIdx}" data-drag-idx="${cIdx}">
-                  <div class="chain-left">
-                    ${!compact ? '<span class="drag-handle" title="拖拽排序">⋮⋮</span>' : ''}
-                    <span class="rank-badge ${rankCls} num">#${cIdx + 1}</span>
-                    <strong class="truncate ${isStruck ? 'strike' : ''}">${esc(m ? m.label : node.routeId)}</strong>
-                    ${m ? `<span class="pill ${m.free ? 'ok' : 'muted'}">${esc(m.costTag)}</span>` : ''}
-                    ${!compact ? renderLatencyPill(node.routeId) : ''}
-                    ${statusBadge}
-                  </div>
-                  <div class="chain-actions">
-                    ${cIdx > 0 ? `<button class="btn xs top-btn" data-move-top="${tIdx}:${cIdx}" title="置顶为 #1">Top</button>` : ''}
-                    <button class="btn icon xs" data-move-up="${tIdx}:${cIdx}" ${cIdx === 0 ? 'disabled' : ''} title="上移">↑</button>
-                    <button class="btn icon xs" data-move-down="${tIdx}:${cIdx}" ${cIdx === task.chain.length - 1 ? 'disabled' : ''} title="下移">↓</button>
-                    <button class="btn icon xs danger" data-remove-chain="${tIdx}:${cIdx}" title="移除">×</button>
-                  </div>
-                </div>
-              `;
-            })
-            .join('')}
-        </div>
-      `;
+      const chainHtml = renderRoutePipeline(ev.nodes, {
+        taskIndex: tIdx, taskName: task.name, compact, preview: compact && !isOpen, renderLatencyPill,
+      });
 
       if (compact) {
         const dotCls = ev.allBlocked ? 'danger' : ev.fallbackTriggered ? 'warn' : 'ok';
@@ -1673,6 +1373,7 @@ function renderTasksTab() {
                 ${task.isCore ? '<span class="pill info">核</span>' : ''}
               </div>
               <span class="task-compact-route truncate ${ev.allBlocked ? 'danger' : ''}">${effLabel}</span>
+              ${isOpen ? '' : chainHtml}
             </div>
             <div class="task-body">
               <div style="display:flex;gap:6px;margin-bottom:8px">
@@ -1684,7 +1385,7 @@ function renderTasksTab() {
                 </select>
                 <button class="pill pill-btn ${task.isCore ? 'info' : 'muted'}" data-toggle-core="${tIdx}">${task.isCore ? '核心' : '非核心'}</button>
               </div>
-              ${chainHtml}
+              ${isOpen ? chainHtml : ''}
               <div class="chain-add-row">
                 <select class="select" id="add-select-${tIdx}">
                   <option value="">+ 追加子模型…</option>
@@ -1964,7 +1665,7 @@ function renderArenaTab() {
   initArenaRoutesIfNeeded();
   const { config } = state.data;
   const compact = isCompactView();
-  const models = config.models || [];
+  const models = (config.models || []).filter(m => m.channel !== 'free-api');
   const history = state.data.arenas || [];
   const arena = state.currentArena;
 
@@ -2456,6 +2157,9 @@ function render() {
   const traceCount = (state.data.traces || []).length;
   const profiles = state.data.profiles || [];
   const activeProfileId = config.activeProfileId || '';
+  root.setAttribute('data-profile-theme', activeProfileId);
+  const graphScroll = new Map([...root.querySelectorAll('.dag-scroll')].map(el =>
+    [el.parentElement.dataset.dagId, [el.scrollLeft, el.scrollTop]]));
 
   root.innerHTML = `
     <div class="shell ${compact ? 'is-compact is-narrow' : ''}${state.densityOverride === 'detailed' ? ' force-detailed' : ''}">
@@ -2499,7 +2203,7 @@ function render() {
           <div class="brand">
             <span class="brand-dot ${config.enabled ? '' : 'off'}"></span>
             <h1>Nagi Team</h1>
-            <span class="ver">v2.3</span>
+            <span class="ver">v2.5</span>
             <span class="muted num">${summary.activeModels}/${summary.totalModels} 模型 · ${summary.taskCount} 路由</span>
             ${liveBlockedCount > 0 ? `<button class="pill pill-btn danger num" id="jumpBlockedTasks">${liveBlockedCount} 空洞</button>` : ''}
             ${coolingTotal > 0 ? `<span class="pill warn num">冷却 ${coolingTotal}</span>` : ''}
@@ -2584,6 +2288,11 @@ function render() {
   `;
 
   bindEvents();
+  for (const el of root.querySelectorAll('.dag-scroll')) {
+    const offset = graphScroll.get(el.parentElement.dataset.dagId);
+    if (offset) el.scrollTo(...offset);
+  }
+  if (state.matrixModel) positionModelPopover();
 }
 
 /* ==================== Event Bindings ==================== */
@@ -2621,6 +2330,7 @@ function bindEvents() {
     render();
   });
   on('btnKillAllRuns', 'click', killAllRuns);
+  on('btnDagHistory', 'click', toggleDagHistory);
   document.querySelectorAll('[data-resume-run]').forEach((btn) =>
     btn.addEventListener('click', () => resumeRun(btn.dataset.resumeRun)),
   );
@@ -2691,6 +2401,81 @@ function bindEvents() {
   });
   on('btnRefresh', 'click', refreshQuotas);
   on('btnRefreshNarrow', 'click', refreshQuotas);
+  on('btnCaptureCb', 'click', () => updateCbAccount('capture_cb_account'));
+  on('btnCbCheckin', 'click', () => toggleCheckinPanel());
+  on('btnCheckinAll', 'click', () => updateCbAccount('cb_checkin_all', { openBrowser: true }));
+  document.querySelectorAll('[data-checkin-slot]').forEach(form => form.addEventListener('submit', event => {
+    event.preventDefault();
+    const payload = { slotId: form.dataset.checkinSlot, expectedDate: form.dataset.expectedDate };
+    for (const field of ['pointsGained', 'officialRemaining']) {
+      const input = form.elements.namedItem(field);
+      if (input.value !== '') payload[field] = input.valueAsNumber;
+    }
+    updateCbAccount('cb_checkin_mark', payload);
+  }));
+  document.querySelectorAll('[data-switch-cb-account]').forEach(btn =>
+    btn.addEventListener('click', () => updateCbAccount('switch_cb_account', { slotId: btn.dataset.switchCbAccount })),
+  );
+  const accountForm = document.getElementById('cbAccountForm');
+  const labelInput = document.getElementById('cbLabel');
+  document.querySelectorAll('[data-remove-cb-account], [data-rename-cb-account]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const remove = Boolean(btn.dataset.removeCbAccount);
+      const slotId = btn.dataset.removeCbAccount || btn.dataset.renameCbAccount;
+      const account = state.data.quotas.codebuddy.accounts.find(a => a.id === slotId);
+      if (!account) return;
+      accountForm.dataset.slotId = slotId;
+      accountForm.dataset.op = remove ? 'remove_cb_account' : 'rename_cb_account';
+      const question = document.getElementById('cbRemoveQuestion');
+      question.hidden = !remove;
+      question.textContent = remove ? `删除「${account.label}」及其本地快照？` : '';
+      labelInput.hidden = labelInput.disabled = remove;
+      labelInput.value = account.label;
+      const submit = document.getElementById('btnConfirmAccount');
+      submit.textContent = remove ? '确认删除' : '保存';
+      submit.className = remove ? 'btn xs danger' : 'btn xs primary';
+      accountForm.hidden = false;
+      if (remove) document.getElementById('btnCancelAccount').focus();
+      else labelInput.select();
+    });
+  });
+  on('btnCancelAccount', 'click', () => { accountForm.hidden = true; });
+  on('cbAccountForm', 'submit', event => {
+    event.preventDefault();
+    const { slotId, op } = accountForm.dataset;
+    const payload = { slotId };
+    if (op === 'rename_cb_account') {
+      payload.label = labelInput.value.trim();
+      if (!payload.label || Array.from(payload.label).length > 24) return toast('请输入 1 至 24 个字符的账号名称');
+    }
+    updateCbAccount(op, payload);
+  });
+  on('btnCalibrateCb', 'click', () => {
+    document.getElementById('cbCalibrationForm').hidden = false;
+    document.getElementById('cbRemaining').focus();
+  });
+  on('btnCancelCb', 'click', () => { document.getElementById('cbCalibrationForm').hidden = true; });
+  on('cbCalibrationForm', 'submit', (event) => {
+    event.preventDefault();
+    const officialRemaining = document.getElementById('cbRemaining').valueAsNumber;
+    if (!Number.isFinite(officialRemaining) || officialRemaining < 0 || state.saving || inFlightMutations) return;
+    const slotId = state.data.quotas.codebuddy.activeSlot ?? undefined;
+    enqueueMutation(async () => {
+      state.saving = true;
+      try {
+        await callTool('nagi_config_manage', {
+          action: 'calibrate_cb_quota', payload: { officialRemaining, slotId },
+        }, { isMutation: true });
+      } catch (err) {
+        toast(`校准失败：${err.message || err}`);
+        return;
+      } finally {
+        state.saving = false;
+      }
+      render();
+      toast('CodeBuddy 余额已校准');
+    });
+  });
   on('btnHeaderReset', 'click', () => resetHealth());
   on('btnHeaderResetNarrow', 'click', () => resetHealth());
   on('btnClearAllHealth', 'click', () => resetHealth());
@@ -2826,7 +2611,9 @@ function bindEvents() {
   });
 
   // Agents Tab
+  bindModelMatrix(state, render);
   on('agentSearch', 'input', (e) => {
+    state.matrixModel = null;
     state.search = e.target.value;
     render();
     const el = document.getElementById('agentSearch');
@@ -2838,6 +2625,7 @@ function bindEvents() {
   document.querySelectorAll('[data-agent-filter]').forEach((btn) =>
     btn.addEventListener('click', () => {
       state.agentFilter = btn.dataset.agentFilter;
+      state.matrixModel = null;
       render();
     }),
   );
@@ -2881,6 +2669,13 @@ function bindEvents() {
       render();
     }),
   );
+  document.querySelectorAll('[data-free-api-provider]').forEach(btn => btn.addEventListener('click', () => {
+    const providerId = btn.dataset.freeApiProvider;
+    const enabled = btn.getAttribute('aria-checked') !== 'true';
+    patchConfig({ op: 'set-free-api-enabled', providerId, enabled }, cfg => {
+      cfg.freeApiProviders.find(p => p.id === providerId).enabled = enabled;
+    });
+  }));
   document.querySelectorAll('[data-toggle-channel]').forEach((el) =>
     el.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -2915,7 +2710,7 @@ function bindEvents() {
   document.querySelectorAll('[data-reset-route]').forEach((btn) =>
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      resetHealth(btn.dataset.resetRoute);
+      if (btn.dataset.resetRoute?.trim()) resetHealth(btn.dataset.resetRoute);
     }),
   );
   document.querySelectorAll('[data-probe-route]').forEach((btn) =>
@@ -3423,6 +3218,14 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 async function boot() {
+  document.addEventListener('pointerdown', e => {
+    if (state.matrixModel && !e.target.closest('.model-popover,[data-matrix-model]')) closeModelPopover(state);
+  });
+  document.addEventListener('keydown', e => {
+    if (state.matrixModel && e.key === 'Escape') closeModelPopover(state);
+  });
+  window.addEventListener('scroll', () => { if (state.matrixModel) positionModelPopover(); }, true);
+  window.addEventListener('resize', positionModelPopover);
   const updateWidthMode = () => {
     const w = document.documentElement?.clientWidth || window.innerWidth;
     const nextNarrow = w < COMPACT_BREAKPOINT;
@@ -3439,6 +3242,37 @@ async function boot() {
   if (typeof ResizeObserver !== 'undefined' && document.body) {
     new ResizeObserver(updateWidthMode).observe(document.body);
   }
+
+  // Only check the small live snapshot between normal run polls.
+  let checkingCodex = false;
+  const editingBalance = () => document.querySelector('#cbCalibrationForm:not([hidden]), #cbAccountForm:not([hidden]), #cbCheckinPanel:not([hidden])');
+  const canRefreshQuota = () => state.tab === 'quotas' && !document.hidden && !inFlightMutations && !state.busy &&
+    !editingBalance() && !document.activeElement?.matches('input,select,textarea');
+  setInterval(async () => {
+    const cx = state.data?.quotas?.codex;
+    if (!cx || checkingCodex || !canRefreshQuota()) return;
+    checkingCodex = true;
+    try {
+      const res = await invokeServerTool('nagi_runtime_ops', {
+        op: 'poll_runs',
+        payload: {
+          codexOnly: true, since: cx.lastSnapshotAt,
+          five: cx.primaryWindow.remainingPercent, week: cx.secondaryWindow.remainingPercent,
+          limitReached: Boolean(cx.lastLimitError),
+        },
+      });
+      const update = res?.structuredContent;
+      if (update?.codex && state.data.quotas.codex === cx && canRefreshQuota()) {
+        state.data.quotas.codex = update.codex;
+        state.data.quotaState = update.quotaState;
+        render();
+      }
+    } catch {
+      // Retry at the next visible tick.
+    } finally {
+      checkingCodex = false;
+    }
+  }, 450);
 
   // Live 1s ticker: fast 3s polling while active/draining, lightweight 15s discovery polling when idle & visible
   let pollTicks = 0;
@@ -3463,6 +3297,22 @@ async function boot() {
         else el.textContent = '就绪';
       });
     }
+    if (state.tab === 'agents' && !state.modelTable &&
+        [...document.querySelectorAll('.model-capsule.is-cooling')].some(el => !getCooldown(el.dataset.matrixModel))) render();
+    // Update rings in place. Resolve the whole chain only when a route leaves cooldown.
+    if (state.tab === 'tasks') {
+      let expired = false;
+      document.querySelectorAll('[data-pipeline-cd]').forEach(signal => {
+        const cd = getCooldown(signal.dataset.pipelineCd);
+        if (!cd) {
+          expired = true;
+          return;
+        }
+        signal.style.setProperty('--remaining', cd.percent + '%');
+        signal.title = cooldownTitle(cd);
+      });
+      if (expired && !state.drag && !document.activeElement?.matches('input,select,textarea')) render();
+    }
 
     const isActivePhase = runs.length > 0 || state.data.config.draining;
     let shouldPoll = false;
@@ -3481,21 +3331,36 @@ async function boot() {
         if (res?.structuredContent) {
           const prevCount = (state.data.activeRuns || []).length;
           const prevTraceId = state.data.traces?.[0]?.runId || '';
+          const { enabled, draining, tasks } = state.data.config;
+          const routeChanged = state.tab === 'agents'
+            ? JSON.stringify(routes) !== JSON.stringify(res.structuredContent.health?.routes || {})
+            : state.tab === 'tasks' && tasks.some(task =>
+              task.chain.some(id => routes[id]?.cooldownUntil !== res.structuredContent.health?.routes?.[id]?.cooldownUntil));
           state.data.activeRuns = res.structuredContent.activeRuns;
           state.data.traces = res.structuredContent.traces;
           state.data.health = res.structuredContent.health;
           state.data.hud = res.structuredContent.hud;
           const pollRev = Number(res.structuredContent.revision || 0);
+          const externalChange = pollRev > Number(state.data.config.revision || 0);
           if (inFlightMutations === 0 && (pollRev === 0 || pollRev >= appliedRevision)) {
             if (pollRev > appliedRevision) appliedRevision = pollRev;
             state.data.config.enabled = res.structuredContent.enabled ?? state.data.config.enabled;
             state.data.config.draining = res.structuredContent.draining ?? state.data.config.draining;
           }
+          const checkinDate = state.data.quotas.codebuddy.checkin?.date;
+          const newDay = checkinDate && checkinDate !== new Date().toLocaleDateString('sv-SE');
+          const refreshConfig = (externalChange || newDay) && !inFlightMutations && !state.drag && !editingBalance() &&
+            !document.activeElement?.matches('input,select,textarea');
+          if (refreshConfig) {
+            if (newDay) await callTool('nagi_registry_ops', { op: 'cb_checkin_status' });
+            else await callTool('nagi_config_manage', { action: 'get_state' });
+          }
           const changed =
-            isActivePhase ||
+            refreshConfig || isActivePhase || routeChanged ||
+            enabled !== state.data.config.enabled || draining !== state.data.config.draining ||
             (state.data.activeRuns || []).length !== prevCount ||
             (state.data.traces?.[0]?.runId || '') !== prevTraceId;
-          if (changed && !document.activeElement?.closest('#codexPolicyForm')) render();
+          if (changed && !state.drag && !document.activeElement?.closest('#codexPolicyForm') && !editingBalance()) render();
         }
       } catch {}
     }

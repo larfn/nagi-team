@@ -111,7 +111,7 @@ export function createActiveRun(
   {
     runId: requestedRunId, channel, route, model, taskLabel, phase = '启动中',
     childPid = null, childWrapperPid = process.pid, outDir = null,
-    attemptIndex = 1, totalCandidates = 1, taskFingerprint,
+    attemptIndex = 1, totalCandidates = 1, taskFingerprint, nodes = null,
   },
   runtimeDir = DEFAULT_RUNTIME_DIR,
 ) {
@@ -156,7 +156,9 @@ export function createActiveRun(
       atomicWriteJson(filePath, {
         runId, channel, route, model, taskLabel: taskLabel || '未命名任务', phase,
         wrapperPid: process.pid, childPid, outDir, attemptIndex, totalCandidates,
-        taskFingerprint, orchestrator, startedAt: now, updatedAt: now,
+        taskFingerprint, orchestrator,
+        ...(Array.isArray(nodes) ? { nodes } : {}),
+        startedAt: now, updatedAt: now,
       });
     });
   }

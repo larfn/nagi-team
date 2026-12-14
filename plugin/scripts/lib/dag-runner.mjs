@@ -656,6 +656,41 @@ export async function runDagDispatch(
   const batchDir = outDir ? path.resolve(outDir) : path.join(runtimeDir, 'runs', batchId);
   fs.mkdirSync(path.join(batchDir, 'nodes'), { recursive: true });
 
+  const resultsById = new Map();
+  const remaining = new Set(plan.topoOrder);
+  const runningNodes = new Map(); // id -> { node, childRunId }
+  let failFastTriggered = false;
+  let cancelPropagated = false;
+  let doneCount = 0;
+
+  // P1-09: Persist compact live DAG topology + node statuses so UI renders real dependency edges in real time.
+  const buildLiveNodeSnapshot = () =>
+    plan.topoOrder.map((id) => {
+      const node = plan.byId.get(id);
+      const finished = resultsById.get(id);
+      const isRunning = runningNodes.has(id);
+      const status = finished
+        ? finished.status === 'OK'
+          ? 'completed'
+          : finished.status === 'SKIPPED'
+            ? 'skipped'
+            : finished.status === 'PARTIAL'
+              ? 'partial'
+              : 'failed'
+        : isRunning
+          ? 'running'
+          : 'waiting';
+      return {
+        id,
+        label: node.label,
+        depth: plan.depth.get(id) ?? 0,
+        dependsOn: node.dependsOn,
+        status,
+        hitRoute: finished?.hitRoute || null,
+        updatedAt: new Date().toISOString(),
+      };
+    });
+
   const activeRun = createActiveRun(
     {
       runId: batchId,
@@ -667,16 +702,10 @@ export async function runDagDispatch(
       outDir: batchDir,
       attemptIndex: 1,
       totalCandidates: plan.nodes.length,
+      nodes: buildLiveNodeSnapshot(),
     },
     runtimeDir,
   );
-
-  const resultsById = new Map();
-  const remaining = new Set(plan.topoOrder);
-  const runningNodes = new Map(); // id -> { node, childRunId }
-  let failFastTriggered = false;
-  let cancelPropagated = false;
-  let doneCount = 0;
 
   const updatePhase = () => {
     const runningIds = [...runningNodes.keys()];
@@ -684,6 +713,7 @@ export async function runDagDispatch(
     activeRun.update({
       phase: `DAG ${doneCount}/${plan.nodes.length} 完成${suffix}`,
       attemptIndex: Math.min(plan.nodes.length, doneCount + 1),
+      nodes: buildLiveNodeSnapshot(),
     });
   };
 

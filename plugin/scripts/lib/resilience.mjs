@@ -179,7 +179,13 @@ export function recordRouteSuccess(state, routeKey, nowMs = Date.now()) {
   };
 }
 
-export function recordRouteFailure(state, routeKey, { category, retryAfter, message, nowMs = Date.now() }) {
+export function recordRouteFailure(state, routeKey, { category, http, retryAfter, message, nowMs = Date.now() }) {
+  // Account keys share the route state machine without cooling the underlying model.
+  if (routeKey.startsWith('codebuddy:')) {
+    const status = Number(http ?? category);
+    if (status === 402) category = 'quota-exceeded';
+    if (status === 429) category = 'rate-limited';
+  }
   state.routes ??= {};
   const prev = state.routes[routeKey] ?? { consecutiveFailures: 0 };
   const failures = (prev.consecutiveFailures ?? 0) + 1;

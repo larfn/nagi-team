@@ -212,7 +212,7 @@ test('MCP server exposes confirmation-free tools, active-run shutdown guard, and
     args: [path.join(mcpDir, 'server.mjs')],
     env: {
       ...process.env,
-      NAGI_UI_HTML: path.join(mcpDir, 'ui', 'dist', 'app.html'),
+      NAGI_UI_HTML: process.env.NAGI_UI_HTML || path.join(mcpDir, 'ui', 'dist', 'app.html'),
       NAGI_TEAM_CONFIG_PATH: path.join(tmp, 'team-config.json'),
       NAGI_TEAM_MD_PATH: path.join(tmp, 'team.md'),
       NAGI_PROFILES_PATH: path.join(tmp, 'profiles.json'),
@@ -286,7 +286,7 @@ test('MCP server exposes confirmation-free tools, active-run shutdown guard, and
   assert.match(psCheck.stdout, /PS_SYNTAX_OK/);
 
   // Verify UI bundle contains v2.3 controls
-  const html = fs.readFileSync(path.join(mcpDir, 'ui', 'dist', 'app.html'), 'utf8');
+  const html = fs.readFileSync(process.env.NAGI_UI_HTML || path.join(mcpDir, 'ui', 'dist', 'app.html'), 'utf8');
   assert.match(html, /btnToggleHud/);
   assert.match(html, /btnKillAllRuns/);
   assert.match(html, /btnDrainShutdown/);

@@ -1,8 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_HEALTH_PATH, getRouteCooldown, loadHealth } from './resilience.mjs';
-import { DEFAULT_USAGE_LEDGER_PATH, loadUsageLedger } from './config-store.mjs';
+import { DEFAULT_HEALTH_PATH, DEFAULT_RUNTIME_DIR, getRouteCooldown, loadHealth } from './resilience.mjs';
+import { DEFAULT_CONFIG_PATH, DEFAULT_USAGE_LEDGER_PATH, computeCalibratedCodeBuddyBalance, createDefaultConfig, loadConfig, loadUsageLedger } from './config-store.mjs';
+import { listAccounts } from './cb-account-pool.mjs';
+import { probeFreeApiProviders } from './openai-compat-dispatch.mjs';
+import { CODEX_SESSIONS_DIR, readCodexQuotaEvents, readLiveCodexQuota, resolveCodexWindows } from './codex-usage.mjs';
 
 const HOME = process.env.USERPROFILE || os.homedir();
 
@@ -33,93 +36,30 @@ function listJsonlByMtime(rootDir, maxFiles = 12) {
   return results.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, maxFiles);
 }
 
-export function probeCodexQuota({ health } = {}) {
-  const sessionsDir = path.join(HOME, '.codex', 'sessions');
-  const authPath = path.join(HOME, '.codex', 'auth.json');
-  const authenticated = fs.existsSync(authPath);
-  const files = listJsonlByMtime(sessionsDir, 10);
+export function probeCodexQuota({ health, sessionsDir = CODEX_SESSIONS_DIR, runtimeDir = DEFAULT_RUNTIME_DIR } = {}) {
+  health ??= loadHealth(path.join(runtimeDir, 'health-state.json'));
+  const live = readLiveCodexQuota(runtimeDir);
+  const eventTime = Date.parse(live?.updatedAt);
+  let latest = live;
+  let limitError = live?.limitError;
 
-  let latestRateLimit = null;
-  let latestRateLimitAt = null;
-  let latestUsageError = null;
-  let latestUsageErrorAt = null;
-  let latestTotalTokens = 0;
-
-  for (const { fp } of files) {
-    let lines;
-    try {
-      const stat = fs.statSync(fp);
-      // Read up to last 512 KB for speed.
-      const readSize = Math.min(stat.size, 512 * 1024);
-      const fd = fs.openSync(fp, 'r');
-      const buf = Buffer.alloc(readSize);
-      fs.readSync(fd, buf, 0, readSize, stat.size - readSize);
-      fs.closeSync(fd);
-      lines = buf.toString('utf8').split(/\r?\n/).filter(Boolean);
-    } catch {
-      continue;
-    }
-
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i];
-      if (!line.includes('rate_limits') && !line.includes('usage_limit_exceeded') && !line.includes('usage limit')) {
-        continue;
-      }
-      let ev;
-      try {
-        ev = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      const ts = ev.timestamp ? Date.parse(ev.timestamp) : 0;
-      const payload = ev.payload || {};
-      if (payload.type === 'task_complete' && payload.error?.codex_error_info === 'usage_limit_exceeded') {
-        if (!latestUsageErrorAt || ts > latestUsageErrorAt) {
-          latestUsageError = payload.error.message;
-          latestUsageErrorAt = ts;
-        }
-      }
-      if (payload.type === 'token_count') {
-        if (payload.info?.total_token_usage?.total_tokens && !latestTotalTokens) {
-          latestTotalTokens = payload.info.total_token_usage.total_tokens;
-        }
-        const rl = payload.rate_limits;
-        if (rl && (rl.primary || rl.secondary)) {
-          if (!latestRateLimitAt || ts > latestRateLimitAt) {
-            latestRateLimit = rl;
-            latestRateLimitAt = ts;
-          }
-        }
-      }
+  // A rollout can be flushed later than its event timestamp. Only inspect newer files.
+  for (const { fp, mtimeMs } of listJsonlByMtime(sessionsDir, 10)) {
+    const coveredUntil = fp === live?.sourceFile ? live.sourceMtimeMs ?? eventTime : eventTime;
+    if (mtimeMs <= coveredUntil) continue;
+    const events = readCodexQuotaEvents(fp, 512 * 1024);
+    if (events.limitError && (!limitError || events.limitError.at > limitError.at)) limitError = events.limitError;
+    if (events.snapshot && (!latest || Date.parse(events.snapshot.updatedAt) > Date.parse(latest.updatedAt))) {
+      latest = events.snapshot;
     }
   }
+  return describeCodexQuota(latest, health, Boolean(live && latest === live), limitError);
+}
 
+export function describeCodexQuota(latest, health, isLive = true, limitError = latest?.limitError) {
+  const authenticated = fs.existsSync(path.join(HOME, '.codex', 'auth.json'));
   const nowMs = Date.now();
-  const primaryResetMs = latestRateLimit?.primary?.resets_at ? latestRateLimit.primary.resets_at * 1000 : null;
-  const primaryWindowMs = (latestRateLimit?.primary?.window_minutes ?? 300) * 60 * 1000;
-  const primaryWindowStartMs = primaryResetMs != null ? primaryResetMs - primaryWindowMs : null;
-  const secondaryResetMs = latestRateLimit?.secondary?.resets_at ? latestRateLimit.secondary.resets_at * 1000 : null;
-
-  const primaryExpired = primaryResetMs != null && primaryResetMs <= nowMs;
-  const secondaryExpired = secondaryResetMs != null && secondaryResetMs <= nowMs;
-
-  // A usage_limit_exceeded error only overrides rate_limits if it happened AFTER the latest valid
-  // token_count snapshot AND inside the current (unexpired) 5h window.
-  const hitLimitRecently =
-    Boolean(latestUsageErrorAt) &&
-    !primaryExpired &&
-    latestUsageErrorAt > (latestRateLimitAt ?? 0) &&
-    (primaryWindowStartMs == null || latestUsageErrorAt >= primaryWindowStartMs);
-
-  let primaryUsedPercent = latestRateLimit?.primary?.used_percent ?? null;
-  if (primaryExpired) primaryUsedPercent = 0;
-  else if (hitLimitRecently) primaryUsedPercent = 100;
-
-  let secondaryUsedPercent = latestRateLimit?.secondary?.used_percent ?? null;
-  if (secondaryExpired) secondaryUsedPercent = 0;
-
-  // Extract human-readable reset hint from error text if no numeric reset timestamp
-  const resetHintMatch = latestUsageError ? /try again at ([^.]+)/i.exec(latestUsageError) : null;
+  const { primaryWindow, secondaryWindow, lastLimitError } = resolveCodexWindows(latest, limitError, nowMs);
 
   // Check if any codex route is currently cooling down in health-state.json
   const codexCooldowns = Object.entries(health?.routes || {})
@@ -130,41 +70,40 @@ export function probeCodexQuota({ health } = {}) {
   return {
     channel: 'codex',
     authenticated,
-    planType: latestRateLimit?.plan_type || 'plus',
+    planType: latest?.planType || 'plus',
     status: !authenticated
       ? 'unauthenticated'
-      : primaryUsedPercent === 100
+      : primaryWindow.usedPercent === 100
         ? 'exhausted'
         : codexCooldowns.length > 0
           ? 'cooling-down'
           : 'ready',
-    primaryWindow: {
-      label: '5 小时限额窗口',
-      windowMinutes: latestRateLimit?.primary?.window_minutes ?? 300,
-      usedPercent: primaryUsedPercent,
-      remainingPercent: primaryUsedPercent != null ? Math.max(0, 100 - primaryUsedPercent) : null,
-      resetsAt: primaryResetMs ? new Date(primaryResetMs).toISOString() : null,
-      resetExpired: primaryExpired,
-      resetHint: resetHintMatch?.[1] || null,
-    },
-    secondaryWindow: {
-      label: '周限额窗口',
-      windowMinutes: latestRateLimit?.secondary?.window_minutes ?? 10080,
-      usedPercent: secondaryUsedPercent,
-      remainingPercent: secondaryUsedPercent != null ? Math.max(0, 100 - secondaryUsedPercent) : null,
-      resetsAt: secondaryResetMs ? new Date(secondaryResetMs).toISOString() : null,
-      resetExpired: secondaryExpired,
-    },
-    credits: latestRateLimit?.credits || { has_credits: false, unlimited: false, balance: '0' },
-    lastSnapshotAt: latestRateLimitAt ? new Date(latestRateLimitAt).toISOString() : null,
-    lastLimitError: hitLimitRecently ? latestUsageError : null,
-    latestSessionTokens: latestTotalTokens,
+    primaryWindow: { label: '5 小时限额窗口', ...primaryWindow },
+    secondaryWindow: { label: '周限额窗口', ...secondaryWindow },
+    credits: latest?.credits || { has_credits: false, unlimited: false, balance: '0' },
+    lastSnapshotAt: latest?.updatedAt ?? null,
+    lastLimitError,
+    latestSessionTokens: latest?.latestSessionTokens ?? 0,
     activeCooldownCount: codexCooldowns.length,
-    source: '~/.codex/sessions/*.jsonl',
+    source: isLive ? 'codex-live-quota.json' : '~/.codex/sessions/*.jsonl',
   };
 }
 
-export function probeCodeBuddyQuota({ health, ledger } = {}) {
+export function probeCodeBuddyQuota({ health, ledger, slotId, runtimeDir = DEFAULT_RUNTIME_DIR } = {}) {
+  health ??= loadHealth(path.join(runtimeDir, 'health-state.json'));
+  ledger ??= loadUsageLedger(runtimeDir === DEFAULT_RUNTIME_DIR ? DEFAULT_USAGE_LEDGER_PATH : path.join(runtimeDir, 'usage-ledger.json'));
+  // P1-07: Isolate corrupted cb-accounts/pool.json so it marks CodeBuddy unavailable without crashing Codex/OFM dispatch.
+  let accounts = [];
+  let poolError = null;
+  try {
+    accounts = listAccounts({ runtimeDir, health, ledger });
+  } catch (err) {
+    poolError = err?.message || String(err);
+  }
+  const activeSlot = accounts.find((account) => account.active)?.id ?? null;
+  // P1-03: Primary balance always tracks activeSlot when managed accounts exist; avoid slot mismatch on main card.
+  const effectiveSlot = accounts.length > 0 ? activeSlot ?? accounts[0].id : slotId ?? 'default';
+  const calibration = computeCalibratedCodeBuddyBalance(ledger, { slotId: effectiveSlot });
   const cbDir = path.join(HOME, '.codebuddy');
   const cliInstalled = fs.existsSync(
     path.join(HOME, '.agents', 'nagi-team-runtime', 'codebuddy', 'node_modules', '@tencent-ai', 'codebuddy-code'),
@@ -186,11 +125,23 @@ export function probeCodeBuddyQuota({ health, ledger } = {}) {
     .map(([route]) => ({ route, ...getRouteCooldown(health, route, nowMs) }))
     .filter((x) => x.coolingDown);
 
+  const coolingSlots = accounts.filter((account) => account.coolingDown).length;
   return {
     channel: 'codebuddy',
+    accounts,
+    activeSlot,
+    poolError,
     installed: cliInstalled,
-    authenticated: cliInstalled && hasSessionDir,
-    status: !cliInstalled ? 'missing' : cooldowns.length > 0 ? 'partial-cooldown' : 'ready',
+    authenticated: !poolError && cliInstalled && (hasSessionDir || accounts.length > 0),
+    status: poolError
+      ? 'pool-error'
+      : !cliInstalled
+        ? 'missing'
+        : coolingSlots && coolingSlots === accounts.length
+          ? 'cooling-down'
+          : cooldowns.length || coolingSlots
+            ? 'partial-cooldown'
+            : 'ready',
     freeTierLabel: 'hy4flash-free (×0.00 零积分)',
     todayCalls: chLedger.todayDate === new Date().toISOString().slice(0, 10) ? chLedger.today || 0 : 0,
     totalCalls: chLedger.calls || 0,
@@ -200,17 +151,27 @@ export function probeCodeBuddyQuota({ health, ledger } = {}) {
     inputTokens: chLedger.inputTokens || 0,
     outputTokens: chLedger.outputTokens || 0,
     estimatedCredits: chLedger.estimatedCredits || 0,
+    calibration,
+    remainingCredits: calibration.calibrated ? calibration.estimatedRemaining : null,
     lastCallAt: chLedger.lastAt || null,
-    activeCooldownCount: cooldowns.length,
+    activeCooldownCount: cooldowns.length + coolingSlots,
     note: '精确账户余额以 CodeBuddy/WorkBuddy 控制台为准，此处实时累计本机派单次数与估算积分',
     source: '~/.agents/nagi-team-runtime/usage-ledger.json',
   };
 }
 
-export async function probeOfmQuota({ health, ledger, activeProbe = false } = {}) {
-  const statsPath = path.join(HOME, '.dsh', 'our-free-model', 'stats.json');
-  const availPath = path.join(HOME, '.dsh', 'our-free-model', 'availability.json');
-  const keyPath = path.join(HOME, '.dsh', 'openai-gateway', 'api-key');
+const ofmChannels = new Map(createDefaultConfig().models
+  .filter(m => m.channel.startsWith('ofm-')).map(m => [m.id, m.channel]));
+const countOfm = channel => [...ofmChannels.values()].filter(ch => ch === channel).length;
+
+export async function probeOfmQuota({
+  health, ledger, activeProbe = false, homeDir = HOME, directKiloAvailable = true,
+} = {}) {
+  const gatewayPort = 8326;
+  const kiloConfirmed = countOfm('ofm-kilo');
+  const statsPath = path.join(homeDir, '.dsh', 'our-free-model', 'stats.json');
+  const availPath = path.join(homeDir, '.dsh', 'our-free-model', 'availability.json');
+  const keyPath = path.join(homeDir, '.dsh', 'openai-gateway', 'api-key');
 
   let stats = { requests: 0, failedRequests: 0, todayTotalTokens: 0 };
   try {
@@ -227,27 +188,29 @@ export async function probeOfmQuota({ health, ledger, activeProbe = false } = {}
     // Ignore parse error.
   }
 
-  let gatewayOnline = null;
+  let gatewayOnline = activeProbe ? false : null;
+  let gatewayConfigured = fs.existsSync(keyPath);
   let gatewayModelCount = 0;
-  let gatewayCheckedAt = null;
+  const gatewayCheckedAt = activeProbe ? new Date().toISOString() : null;
 
-  if (activeProbe && fs.existsSync(keyPath)) {
-    gatewayCheckedAt = new Date().toISOString();
-    try {
-      const key = fs.readFileSync(keyPath, 'utf8').trim();
-      const res = await fetch('http://127.0.0.1:8326/v1/models', {
-        headers: { authorization: `Bearer ${key}` },
-        signal: AbortSignal.timeout(2500),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        gatewayOnline = true;
-        gatewayModelCount = Array.isArray(data.data) ? data.data.length : 0;
-      } else {
-        gatewayOnline = false;
-      }
-    } catch {
-      gatewayOnline = false;
+  if (activeProbe && gatewayConfigured) {
+    let key = '';
+    try { key = fs.readFileSync(keyPath, 'utf8').trim(); } catch { /* No usable key. */ }
+    gatewayConfigured = Boolean(key);
+    if (gatewayConfigured) {
+      try {
+        const res = await fetch('http://127.0.0.1:' + gatewayPort + '/v1/models', {
+          headers: { authorization: 'Bearer ' + key }, redirect: 'error',
+          signal: AbortSignal.timeout(2500),
+        });
+        if (res.ok) {
+          const { data } = await res.json();
+          gatewayModelCount = Array.isArray(data) ? data.length : 0;
+          gatewayOnline = gatewayModelCount > 0;
+        } else {
+          await res.body?.cancel();
+        }
+      } catch { /* A failed probe leaves the gateway offline. */ }
     }
   }
 
@@ -263,7 +226,7 @@ export async function probeOfmQuota({ health, ledger, activeProbe = false } = {}
 
   const nowMs = Date.now();
   const ofmCooldowns = Object.entries(health?.routes || {})
-    .filter(([k]) => k.startsWith('our-free-model/') || k.startsWith('minimax/'))
+    .filter(([k]) => ofmChannels.has(k))
     .map(([route]) => ({ route, ...getRouteCooldown(health, route, nowMs) }))
     .filter((x) => x.coolingDown);
 
@@ -273,17 +236,30 @@ export async function probeOfmQuota({ health, ledger, activeProbe = false } = {}
     (ledger?.channels?.['ofm-minimax']?.calls || 0) +
     (ledger?.channels?.ofm?.calls || 0);
 
+  const kiloCooling = ofmCooldowns.filter(({ route }) => ofmChannels.get(route) === 'ofm-kilo').length;
+  const availableKiloCount = directKiloAvailable || gatewayOnline ? kiloConfirmed - kiloCooling : 0;
+  const readyCount = gatewayOnline || (gatewayOnline === null && directKiloAvailable)
+    ? ofmChannels.size - ofmCooldowns.length : availableKiloCount;
+  const [status, statusLabel] = gatewayOnline === true ? ['gateway-online', '网关在线（全通道）']
+    : !availableKiloCount ? ['gateway-offline', '网关离线']
+    : gatewayOnline === false ? ['direct-kilo-fallback', '网关离线 · Kilo 直连可用']
+    : ['snapshot', '待探测 · Kilo 直连可用'];
+  const statusHint = status === 'direct-kilo-fallback'
+    ? `本机 ${gatewayPort} DSH/OpenCode 网关不可用，EAC/MiniMax 暂不可用；${availableKiloCount} 条 Kilo 免费路线仍可直连使用`
+    : statusLabel;
   return {
     channel: 'ofm',
-    confirmedTotal: 26,
-    kiloConfirmed: 11,
-    eacConfirmed: 13,
-    minimaxConfirmed: 2,
+    confirmedTotal: ofmChannels.size,
+    kiloConfirmed, availableKiloCount, readyCount,
+    eacConfirmed: countOfm('ofm-eac'),
+    minimaxConfirmed: countOfm('ofm-minimax'),
+    gatewayConfigured,
     gatewayOnline,
+    gatewayPort,
     gatewayModelCount,
     gatewayCheckedAt,
-    directKiloAvailable: true,
-    status: gatewayOnline === true ? 'gateway-online' : gatewayOnline === false ? 'direct-kilo-fallback' : 'snapshot',
+    directKiloAvailable: directKiloAvailable && availableKiloCount > 0,
+    status, statusLabel, statusHint,
     dshStatsRequests: stats.requests,
     dshStatsFailed: stats.failedRequests,
     dshTodayTokens: stats.todayTotalTokens,
@@ -296,22 +272,33 @@ export async function probeOfmQuota({ health, ledger, activeProbe = false } = {}
 }
 
 export async function collectAllQuotas({
-  healthPath = DEFAULT_HEALTH_PATH,
-  ledgerPath = DEFAULT_USAGE_LEDGER_PATH,
+  configPath = DEFAULT_CONFIG_PATH,
+  config = fs.existsSync(configPath) ? loadConfig(configPath) : undefined,
+  env = process.env,
+  runtimeDir = DEFAULT_RUNTIME_DIR,
+  healthPath = runtimeDir === DEFAULT_RUNTIME_DIR ? DEFAULT_HEALTH_PATH : path.join(runtimeDir, 'health-state.json'),
+  ledgerPath = runtimeDir === DEFAULT_RUNTIME_DIR ? DEFAULT_USAGE_LEDGER_PATH : path.join(runtimeDir, 'usage-ledger.json'),
+  cbSlotId,
   activeProbe = false,
 } = {}) {
   const health = loadHealth(healthPath);
   const ledger = loadUsageLedger(ledgerPath);
-  const [codex, codebuddy, ofm] = await Promise.all([
-    Promise.resolve(probeCodexQuota({ health })),
-    Promise.resolve(probeCodeBuddyQuota({ health, ledger })),
-    probeOfmQuota({ health, ledger, activeProbe }),
-  ]);
+  // An active gateway probe may take seconds. Sample Codex after it so an
+  // older dashboard response cannot overwrite a newer watcher update.
+  const ofm = await probeOfmQuota({ health, ledger, activeProbe });
+  const codex = probeCodexQuota({ health, runtimeDir });
+  const codebuddy = probeCodeBuddyQuota({ health, ledger, runtimeDir, slotId: cbSlotId });
+  const providers = probeFreeApiProviders(config, env);
   return {
     collectedAt: new Date().toISOString(),
     activeProbe,
     codex,
     codebuddy,
+    freeApi: {
+      configuredCount: providers.filter(p => p.configured).length,
+      enabledCount: providers.filter(p => p.enabled).length,
+      providers,
+    },
     ofm,
   };
 }

@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isFreeApiRoute } from './openai-compat-dispatch.mjs';
+import { DEFAULT_RUNTIME_DIR } from './resilience.mjs';
 import { estimatePromptMetrics } from './context-slicer.mjs';
 
 const MAX_REF_CHARS = 24_000;
@@ -7,6 +9,14 @@ const MAX_TOTAL_REF_CHARS = 72_000;
 export const ORCHESTRATION_TOKENS = 350;
 const RETRY_ORCHESTRATION_TOKENS = 150;
 export const CACHED_INPUT_WEIGHT = 0.1;
+
+function isCredentialRef(file, runtimeDir) {
+  const parts = file.split(/[\\/]/).map(part => part.split(':')[0].replace(/[. ]+$/, '').toLowerCase());
+  if (parts.includes('.codebuddy') || parts.includes('cb-accounts')) return true;
+  if (parts.some((part, i) => part === 'secrets' && parts[i - 1] === 'nagi-team-runtime')) return true;
+  const relative = path.relative(path.resolve(runtimeDir, 'secrets'), file);
+  return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
+}
 
 function isSensitiveRef(file) {
   return file.split(/[\\/]/).some((part) =>
@@ -26,6 +36,7 @@ export function expandCompactTaskPrompt({
   refs = [],
   cwd = process.cwd(),
   allowSensitiveRefs = false,
+  runtimeDir = DEFAULT_RUNTIME_DIR,
 } = {}) {
   let body = String(prompt || '').trim();
   const headerLines = [];
@@ -52,9 +63,9 @@ export function expandCompactTaskPrompt({
     const absPath = path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath);
     let raw;
     try {
-      if (allowSensitiveRefs !== true && isSensitiveRef(absPath)) return null;
+      if (isCredentialRef(absPath, runtimeDir) || (allowSensitiveRefs !== true && isSensitiveRef(absPath))) return null;
       const real = fs.realpathSync.native(absPath);
-      if (allowSensitiveRefs !== true && isSensitiveRef(real)) return null;
+      if (isCredentialRef(real, runtimeDir) || (allowSensitiveRefs !== true && isSensitiveRef(real))) return null;
       if (!fs.statSync(real).isFile()) return null;
       raw = fs.readFileSync(real, 'utf8');
     } catch {
@@ -231,7 +242,11 @@ function attemptCost(attempt) {
     billingType = 'account';
     costChannel = 'account';
     label = 'MiniMax 账号';
-  } else if (free === true || channel === 'ofm-kilo' || channel === 'ofm-eac' || route === 'codebuddy/hy4flash-free') {
+  } else if (channel === 'free-api' || route?.startsWith('free-api/')) {
+    billingType = costChannel = isFreeApiRoute(route) ? 'free' : 'account';
+    label = billingType === 'free' ? '免费 ¥0' : '第三方API·费用自理';
+  } else if (free === true ||
+             channel === 'ofm-kilo' || channel === 'ofm-eac' || route === 'codebuddy/hy4flash-free') {
     billingType = 'free';
     costChannel = 'free';
     label = '免费 ¥0';

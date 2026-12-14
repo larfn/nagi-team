@@ -275,7 +275,7 @@ test('4. MCP server exposes dryRun on nagi_dispatch_batch, guards resume_run wit
   );
 
   // 4c. Built UI bundle reflects new resume button & estimation wording
-  const html = fs.readFileSync(path.join(PLUGIN_ROOT, 'mcp', 'ui', 'dist', 'app.html'), 'utf8');
+  const html = fs.readFileSync(process.env.NAGI_UI_HTML || path.join(PLUGIN_ROOT, 'mcp', 'ui', 'dist', 'app.html'), 'utf8');
   assert.match(html, /data-resume-run/);
   assert.match(html, /今日净省 AG 等效（估算）/);
 });

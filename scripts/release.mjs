@@ -8,13 +8,7 @@ import { parseArgs } from 'node:util';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKSPACE_ROOT = path.resolve(__dirname, '..');
-const DEFAULT_PLUGIN_DIR = path.join(
-  process.env.USERPROFILE || os.homedir(),
-  '.gemini',
-  'config',
-  'plugins',
-  'nagi-team',
-);
+const DEFAULT_PLUGIN_DIR = path.join(WORKSPACE_ROOT, 'plugin');
 
 // P1-14: Strict publish allowlist — prevents accidental inclusion of .env, keys, caches, or scratch artifacts.
 const ALLOWLIST_EXACT_FILES = new Set([
@@ -415,6 +409,7 @@ async function main() {
 
   // 2. Build single-file MCP App UI (P2-08: isolated temp output when readOnlyMode)
   let tempUiDir = null;
+  let allowlistedFiles;
   const builtUiPath = readOnlyMode
     ? path.join((tempUiDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nagi-ui-verify-'))), 'app.html')
     : path.join(pluginDir, 'mcp', 'ui', 'dist', 'app.html');
@@ -427,45 +422,54 @@ async function main() {
     if (!fs.existsSync(builtUiPath) || fs.statSync(builtUiPath).size < 10000) {
       throw new Error(`UI 构建产物异常：${builtUiPath}`);
     }
+
+    // 3. Syntax-check every allowlisted .mjs / .cjs under plugin
+    console.log('\n==> [syntax-check] 校验所有白名单脚本语法');
+    allowlistedFiles = collectAllowlistedPluginFiles(pluginDir);
+    const scriptFiles = allowlistedFiles.filter((f) => /\.(mjs|cjs)$/.test(f.rel));
+    for (const f of scriptFiles) {
+      const chk = spawnSync(process.execPath, ['--check', f.full], { encoding: 'utf8', windowsHide: true });
+      if (chk.status !== 0) {
+        throw new Error(`语法检查失败: ${f.full}\n${chk.stderr || chk.stdout}`);
+      }
+    }
+    console.log(`  通过 ${scriptFiles.length} 个脚本语法检查`);
+
+    // 4. Run full automated test suites (P2-08: isolate AGENTS.md via temp path so tests never mutate live rules)
+    if (!values['skip-tests']) {
+      const tmpAgentsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nagi-test-agents-'));
+      try {
+        const testEnv = {
+          ...process.env,
+          NAGI_RUNTIME_DIR: path.join(tmpAgentsDir, 'runtime'),
+          NAGI_CODEX_SESSIONS_DIR: path.join(tmpAgentsDir, 'codex-sessions'),
+          NAGI_TEST_PLUGIN_DIR: pluginDir,
+          NAGI_UI_HTML: builtUiPath,
+          NAGI_AGENTS_MD_PATH: path.join(tmpAgentsDir, 'AGENTS.md'),
+        };
+        // A verify launched by Nagi must not inherit the parent task's live account pool or paths.
+        for (const name of ['NAGI_PARENT_RUN_ID', 'NAGI_TEAM_CONFIG_PATH', 'NAGI_USAGE_LEDGER_PATH',
+          'NAGI_TEAM_MD_PATH', 'NAGI_PROFILES_PATH', 'NAGI_HEALTH_PATH']) delete testEnv[name];
+        const transportTest = path.join(WORKSPACE_ROOT, 'work', 'nagi-codebuddy-windows', 'transport.test.cjs');
+        const codebuddyScript = path.join(pluginDir, 'scripts', 'codebuddy-text.cjs');
+        const transportEnv = { ...testEnv };
+        // Each transport fixture sets its own USERPROFILE and needs an independent health file.
+        delete transportEnv.NAGI_RUNTIME_DIR;
+        runChecked(process.execPath, [transportTest, codebuddyScript], { label: 'test-transport', env: transportEnv });
+
+        const v2TestsDir = path.join(WORKSPACE_ROOT, 'work', 'v2-tests');
+        const testFiles = fs
+          .readdirSync(v2TestsDir)
+          .filter((name) => name.endsWith('.test.mjs'))
+          .sort()
+          .map((name) => path.join(v2TestsDir, name));
+        runChecked(process.execPath, ['--test', ...testFiles], { label: 'test-v2-suites', env: testEnv });
+      } finally {
+        fs.rmSync(tmpAgentsDir, { recursive: true, force: true });
+      }
+    }
   } finally {
     if (tempUiDir) fs.rmSync(tempUiDir, { recursive: true, force: true });
-  }
-
-  // 3. Syntax-check every allowlisted .mjs / .cjs under plugin
-  console.log('\n==> [syntax-check] 校验所有白名单脚本语法');
-  const allowlistedFiles = collectAllowlistedPluginFiles(pluginDir);
-  const scriptFiles = allowlistedFiles.filter((f) => /\.(mjs|cjs)$/.test(f.rel));
-  for (const f of scriptFiles) {
-    const chk = spawnSync(process.execPath, ['--check', f.full], { encoding: 'utf8', windowsHide: true });
-    if (chk.status !== 0) {
-      throw new Error(`语法检查失败: ${f.full}\n${chk.stderr || chk.stdout}`);
-    }
-  }
-  console.log(`  通过 ${scriptFiles.length} 个脚本语法检查`);
-
-  // 4. Run full automated test suites (P2-08: isolate AGENTS.md via temp path so tests never mutate live rules)
-  if (!values['skip-tests']) {
-    const tmpAgentsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nagi-test-agents-'));
-    try {
-      const testEnv = {
-        ...process.env,
-        NAGI_TEST_PLUGIN_DIR: pluginDir,
-        NAGI_AGENTS_MD_PATH: path.join(tmpAgentsDir, 'AGENTS.md'),
-      };
-      const transportTest = path.join(WORKSPACE_ROOT, 'work', 'nagi-codebuddy-windows', 'transport.test.cjs');
-      const codebuddyScript = path.join(pluginDir, 'scripts', 'codebuddy-text.cjs');
-      runChecked(process.execPath, [transportTest, codebuddyScript], { label: 'test-transport', env: testEnv });
-
-      const v2TestsDir = path.join(WORKSPACE_ROOT, 'work', 'v2-tests');
-      const testFiles = fs
-        .readdirSync(v2TestsDir)
-        .filter((name) => name.endsWith('.test.mjs'))
-        .sort()
-        .map((name) => path.join(v2TestsDir, name));
-      runChecked(process.execPath, ['--test', ...testFiles], { label: 'test-v2-suites', env: testEnv });
-    } finally {
-      fs.rmSync(tmpAgentsDir, { recursive: true, force: true });
-    }
   }
 
   if (values['verify-only']) {

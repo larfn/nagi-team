@@ -15,15 +15,20 @@ import {
   resolveTaskBudgetMode,
   loadConfig,
   loadUsageLedger,
+  recordUsageEvent,
   mutateConfigLocked,
   saveConfig,
 } from './lib/config-store.mjs';
 import {
   DEFAULT_HEALTH_PATH,
   DEFAULT_RUNTIME_DIR,
+  getRouteCooldown,
   hasCodexProgress,
   loadHealth,
   orderRoutesByHealth,
+  recordRouteFailure,
+  recordRouteSuccess,
+  updateHealthLocked,
   withJsonFileLock,
 } from './lib/resilience.mjs';
 import {
@@ -47,6 +52,7 @@ import {
 } from './lib/ticket-engine.mjs';
 
 import { collectAllQuotas } from './lib/quota-probe.mjs';
+import { dispatchOpenAiCompat } from './lib/openai-compat-dispatch.mjs';
 import { redactText, restoreText, shouldRedactChannel } from './lib/redactor.mjs';
 import { snapshotScopedFiles, snapshotDirectoryState, assessWriteChanges, withTextOnlyNotice } from './lib/task-envelope.mjs';
 
@@ -100,6 +106,7 @@ function readAttemptStatus(attemptDir, res) {
 }
 
 function detectChannelForRoute(routeId) {
+  if (routeId.startsWith('free-api/')) return 'free-api';
   if (routeId.startsWith('codex/')) return 'codex';
   if (routeId.startsWith('codebuddy/')) return 'codebuddy';
   if (routeId.startsWith('minimax/')) return 'ofm-minimax';
@@ -109,6 +116,9 @@ function detectChannelForRoute(routeId) {
 
 async function defaultExecuteSingleRoute({
   routeId,
+  provider,
+  signal,
+  promptText,
   taskFilePath,
   attemptDir,
   mode,
@@ -131,6 +141,17 @@ async function defaultExecuteSingleRoute({
   }
   const to = timeouts || TIMEOUT_PRESETS.coding;
   const startedMs = Date.now();
+
+  if (channel === 'free-api') {
+    const result = await dispatchOpenAiCompat({
+      provider, modelId: provider.modelId, prompt: promptText, signal,
+      timeoutMs: Math.min(45000, to.totalSeconds * 1000 || 45000),
+    });
+    return {
+      ...result, model: provider.modelId, realUsage: result.usage, durationMs: Date.now() - startedMs,
+      state: result.ok ? 'completed' : result.errorCategory === 'timeout' ? 'timed-out' : 'failed',
+    };
+  }
 
   if (channel === 'codex') {
     const model = routeId.slice('codex/'.length);
@@ -410,6 +431,7 @@ export async function runUnifiedDispatch({
   cwd = process.cwd(),
   runId: requestedRunId = null,
   parentCancelPath = null,
+  signal,
   injectedUpstreamContext = '',
   postExpandTransform = null,
   resumeFromRunId = null,
@@ -483,6 +505,7 @@ export async function runUnifiedDispatch({
     format,
     refs,
     allowSensitiveRefs,
+    runtimeDir,
     cwd,
   });
   const transformedExpandedText =
@@ -544,13 +567,14 @@ export async function runUnifiedDispatch({
   // 4. Resolve full multi-channel candidate chain (Item #9)
   const health = loadHealth(healthPath);
   const ledger = loadUsageLedger(ledgerPath);
-  const quotas = await collectAllQuotas({ healthPath, ledgerPath, activeProbe: false });
+  const quotas = await collectAllQuotas({ config, runtimeDir, healthPath, ledgerPath, activeProbe: false });
   const quotaState = evaluateQuotaPolicy(config, { ledger, quotas });
   const { effectiveMode: budgetMode } = resolveTaskBudgetMode(config, resolvedTask, { quotaState });
   const hasRoutes = Array.isArray(explicitRoutes) && explicitRoutes.length > 0;
   const requested = hasRoutes ? explicitRoutes : [model, ...(resolvedTask?.chain || [])].filter(Boolean);
   const overridden = [];
   let candidateChain = [...new Set(requested)].filter((routeId) => {
+    if (routeId.startsWith('free-api/') && (mode !== 'ro' || !config.models.some(m => m.id === routeId))) return false;
     const policy = isModelActive(config, routeId, { budgetMode, allowUnknown: false });
     if (policy.active) return true;
     if (allowPolicyOverride !== true) return false;
@@ -566,6 +590,8 @@ export async function runUnifiedDispatch({
     candidateChain = writable;
   }
 
+  // The general sorter revives the earliest cooling route. Never revive direct HTTP routes.
+  candidateChain = candidateChain.filter(id => !id.startsWith('free-api/') || !getRouteCooldown(health, id).coolingDown);
   const ordered = orderRoutesByHealth(candidateChain, health);
   candidateChain = ordered.active;
 
@@ -615,7 +641,8 @@ export async function runUnifiedDispatch({
   const runId = requestedRunId || `run-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   const finalOutDir = path.resolve(outDir || path.join(runtimeDir, 'runs', runId));
   // P1-06: Re-check parent batch cancellation AFTER async quota fetch and BEFORE registering activeRun
-  if (parentCancelPath && fs.existsSync(parentCancelPath)) {
+  const parentCancelled = () => signal?.aborted || (parentCancelPath && fs.existsSync(parentCancelPath));
+  if (parentCancelled()) {
     const { ticket, markdown } = formatDeliveryTicket({
       status: 'FAIL',
       summary: '所属 DAG 批次已取消，子任务未启动',
@@ -665,7 +692,7 @@ export async function runUnifiedDispatch({
     fs.mkdirSync(finalOutDir, { recursive: true });
     fs.writeFileSync(materializedTaskPath, `${redaction.text}\n`, 'utf8');
     for (let i = 0; i < candidateChain.length && attempts.length < attemptLimit; i++) {
-      if (activeRun.isCancelled()) {
+      if (parentCancelled() || activeRun.isCancelled()) {
         lastAttempt = { ok: false, route: candidateChain[i], state: 'cancelled', errorCategory: 'cancelled', durationMs: 0, content: '' };
         break;
       }
@@ -674,6 +701,7 @@ export async function runUnifiedDispatch({
       const channel = meta?.channel || detectChannelForRoute(routeId);
       if (blockedChannels.has(channel)) continue;
       // P1: Re-verify live config & Drain state before EVERY attempt (including i === 0 after async quota fetch)
+      let provider;
       if (fs.existsSync(configPath)) {
         const liveCfg = loadConfig(configPath);
         if (!liveCfg.enabled || liveCfg.draining) {
@@ -684,7 +712,10 @@ export async function runUnifiedDispatch({
           const liveAct = isModelActive(liveCfg, routeId, { budgetMode, allowUnknown: false });
           if (!liveAct.active) continue;
         }
+        provider = liveCfg.freeApiProviders.find(p => p.enabled && `free-api/${p.id}/${p.modelId}` === routeId);
       }
+      const direct = channel === 'free-api';
+      if (direct && (!provider || getRouteCooldown(loadHealth(healthPath), routeId).coolingDown)) continue;
       const index = attempts.length + 1;
       activeRun.update({
         channel: detectChannelForRoute(routeId),
@@ -704,9 +735,16 @@ export async function runUnifiedDispatch({
       const beforeScope = mode === 'rw' ? snapshotScopedFiles(scope, cwd) : null;
       const beforeDir = mode === 'rw' ? snapshotDirectoryState(cwd, 1200, attemptDir) : null;
       let res;
+      const controller = direct ? new AbortController() : null;
+      const requestSignal = direct && signal ? AbortSignal.any([controller.signal, signal]) : controller?.signal;
+      const poll = direct ? setInterval(() => {
+        if (parentCancelled() || activeRun.isCancelled()) controller.abort();
+      }, 100) : null;
       try {
         res = await executor({
+          signal: requestSignal,
           routeId,
+          provider,
           taskFilePath,
           promptText,
           attemptDir,
@@ -723,11 +761,28 @@ export async function runUnifiedDispatch({
           env,
         });
       } catch (error) {
-        if (runnerOverride) throw error;
+        if (runnerOverride && !requestSignal?.aborted) throw error;
         res = { ok: false, state: 'failed', errorCategory: 'execution-error', errorMessage: error.message, writeChangeStatus: 'unknown' };
+      } finally {
+        if (poll) clearInterval(poll);
       }
 
+      if (direct && (requestSignal.aborted || parentCancelled() || activeRun.isCancelled() || res.errorCategory === 'cancelled')) {
+        res = { ok: false, state: 'cancelled', errorCategory: 'cancelled', content: '', durationMs: res.durationMs };
+      }
       res = { ...res, route: routeId, channel: meta?.channel || res.channel || detectChannelForRoute(routeId) };
+      if (direct && res.state !== 'cancelled') {
+        // Unlike the CLI wrappers, the direct HTTP transport has no child process to post usage.
+        const categories = { rate_limit: 'rate-limited', auth: 'auth-failed', quota: 'quota-exceeded',
+          upstream_error: 'upstream-5xx', timeout: 'timed-out' };
+        updateHealthLocked(healthPath, health => res.ok ? recordRouteSuccess(health, routeId)
+          : recordRouteFailure(health, routeId, { category: categories[res.errorCategory] || res.errorCategory, retryAfter: res.retryAfter }));
+        recordUsageEvent({
+          route: routeId, channel, model: provider.modelId, ok: res.ok, durationMs: res.durationMs,
+          inputTokens: res.realUsage?.inputTokens ?? res.inputTokens, outputTokens: res.realUsage?.outputTokens ?? res.outputTokens,
+          billingType: meta.free ? 'free' : 'account', errorCategory: res.errorCategory,
+        }, ledgerPath);
+      }
       if (codex && res.state === 'completed' && !res.content?.trim()) {
         res.ok = false;
         res.errorCategory = 'result-contract-error';
@@ -881,9 +936,9 @@ export async function runUnifiedDispatch({
 
   return {
     ok: Boolean(winner),
-    verdict: winner ? 'COMPLETED' : partial ? 'PARTIAL' : 'FAILED',
+    verdict: winner ? 'COMPLETED' : partial ? 'PARTIAL' : lastAttempt?.state === 'cancelled' ? 'CANCELLED' : 'FAILED',
     threadId: lastAttempt?.threadId || null,
-    exitCode: winner ? 0 : lastAttempt?.exitCode || 1,
+    exitCode: winner ? 0 : lastAttempt?.state === 'cancelled' ? 130 : lastAttempt?.exitCode || 1,
     runId: activeRun.runId,
     outDir: finalOutDir,
     answerPath: finalContent ? answerPath : null,

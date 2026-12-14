@@ -102,7 +102,7 @@ test('MCP App server exposes ui:// resource, Antigravity entrypoints, and suppor
     args: [path.join(mcpDir, 'server.mjs')],
     env: {
       ...process.env,
-      NAGI_UI_HTML: path.join(mcpDir, 'ui', 'dist', 'app.html'),
+      NAGI_UI_HTML: process.env.NAGI_UI_HTML || path.join(mcpDir, 'ui', 'dist', 'app.html'),
       NAGI_TEAM_CONFIG_PATH: cfgPath,
       NAGI_TEAM_MD_PATH: mdPath,
       NAGI_PROFILES_PATH: path.join(tmp, 'profiles.json'),
@@ -125,7 +125,7 @@ test('MCP App server exposes ui:// resource, Antigravity entrypoints, and suppor
   assert.match(readRes.contents[0].text, /Nagi Team 控制中心/);
   assert.match(readRes.contents[0].text, /hero-narrow-bar/);
   assert.match(readRes.contents[0].text, /data-move-top/);
-  assert.match(readRes.contents[0].text, /chain-arrow/);
+  assert.match(readRes.contents[0].text, /chain-arrow|route-pipeline/);
   assert.match(readRes.contents[0].text, /data-accordion-channel/);
   assert.match(readRes.contents[0].text, /active-runs-bar/);
   assert.match(readRes.contents[0].text, /trace-drawer/);
@@ -784,7 +784,7 @@ test('route-learning matches implicit Route Hints, renders to team.md, and enfor
   assert.equal(routeLearning.listActiveStickyAvoidance({ filePath: stickyPath }).length, 0);
 
   // 4. UI bundle contains Route Hint Tester & Sticky Avoidance card
-  const html = fs.readFileSync(path.join(mcpDir, 'ui', 'dist', 'app.html'), 'utf8');
+  const html = fs.readFileSync(process.env.NAGI_UI_HTML || path.join(mcpDir, 'ui', 'dist', 'app.html'), 'utf8');
   assert.match(html, /隐式路由分类测试/);
   assert.match(html, /同会话避坑记忆/);
 });
@@ -853,7 +853,7 @@ test('arena-runner executes concurrent dual-route race, computes LCS line diff, 
   assert.equal(arenaRunner.listArenaRuns(tmp).length, 0);
 
   // 3. UI bundle contains Arena controls
-  const html = fs.readFileSync(path.join(mcpDir, 'ui', 'dist', 'app.html'), 'utf8');
+  const html = fs.readFileSync(process.env.NAGI_UI_HTML || path.join(mcpDir, 'ui', 'dist', 'app.html'), 'utf8');
   assert.match(html, /双路并发赛马/);
   assert.match(html, /核心差异 Diff/);
 });
