@@ -84,7 +84,7 @@ const state = {
   drag: null,
 };
 
-const app = new App({ name: 'Nagi Team Control Panel', version: '2.5.1' }, {});
+const app = new App({ name: 'Nagi Team Control Panel', version: '2.6.0' }, {});
 let toastTimer = null;
 let lastCockpitSnapshot;
 
@@ -181,9 +181,28 @@ function applyServerState(nextData, { isMutation = false } = {}) {
 const APP_GATEWAY_NAMES = new Set(['nagi_config_manage', 'nagi_registry_ops', 'nagi_runtime_ops', 'nagi_arena_ops']);
 const PANEL_SESSION_TOKEN =
   (typeof document !== 'undefined' && document.querySelector('meta[name="nagi-panel-token"]')?.content) || '';
+const IS_HTTP_FALLBACK =
+  typeof window !== 'undefined' &&
+  window.self === window.top &&
+  /^https?:$/i.test(window.location?.protocol || '');
 
-function invokeServerTool(name, args = {}) {
+async function invokeServerTool(name, args = {}) {
   const finalArgs = APP_GATEWAY_NAMES.has(name) ? { ...args, panelToken: PANEL_SESSION_TOKEN } : args;
+  if (IS_HTTP_FALLBACK) {
+    const resp = await fetch('/api/rpc', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-nagi-panel-token': PANEL_SESSION_TOKEN,
+      },
+      body: JSON.stringify({ name, arguments: finalArgs }),
+    });
+    const data = await resp.json().catch(() => ({ isError: true, error: `HTTP ${resp.status}` }));
+    if (!resp.ok || data?.isError) {
+      throw new Error(data?.error || data?.content?.find((item) => item.type === 'text')?.text || `HTTP ${resp.status}`);
+    }
+    return data;
+  }
   return app.callServerTool({ name, arguments: finalArgs });
 }
 
@@ -3367,6 +3386,25 @@ async function boot() {
   }, 1000);
 
   render();
+  if (IS_HTTP_FALLBACK) {
+    const initialTab = new URLSearchParams(window.location.search).get('tab');
+    if (initialTab && ['quotas', 'agents', 'tasks', 'arena', 'health'].includes(initialTab)) {
+      state.tab = initialTab;
+    }
+    try {
+      if (window.location.search) {
+        window.history.replaceState(null, '', window.location.pathname);
+      }
+    } catch {}
+    try {
+      await callTool('nagi_config_manage', { action: 'get_state', payload: {} });
+      render();
+    } catch (err) {
+      const root = document.getElementById('app');
+      if (root) root.innerHTML = `<div class="shell"><div class="card">初始化失败：${esc(err.message || err)}</div></div>`;
+    }
+    return;
+  }
   await app.connect();
   state.hostCaps = app.getHostCapabilities?.() || {};
   const ctx = app.getHostContext();

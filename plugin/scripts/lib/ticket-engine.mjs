@@ -134,7 +134,16 @@ export function evaluateDelegationRoi({
   refs = [],
   mode = 'ro',
   scope = [],
+  roiThreshold = 'balanced',
+  masterChannel = 'antigravity',
 } = {}) {
+  const masterName = masterChannel === 'codex'
+    ? 'Codex'
+    : masterChannel === 'opencode'
+      ? 'OpenCode'
+      : masterChannel === 'dsh'
+        ? 'DSH / 免费池'
+        : 'Antigravity';
   if (forceDelegate || explicitModel) {
     return { shouldDelegate: true, verdict: 'DELEGATE', reason: '用户显式指定下派/模型' };
   }
@@ -160,11 +169,50 @@ export function evaluateDelegationRoi({
   const estimatedOutputTokens = bulkCue ? 900 : hasRefs ? 600 : Math.max(120, Math.round(metrics.estimatedTokens * 1.4));
   const estimatedDirectTokens = metrics.estimatedTokens + estimatedOutputTokens;
 
+  if (roiThreshold === 'aggressive') {
+    const devCue = /读|查|文件|脚本|代码|测试|函数|接口|改|写|分析|总结|整理|翻译|对比/i.test(prompt);
+    if (!hasRefs && !bulkCue && !devCue && metrics.chars < 35) {
+      return {
+        shouldDelegate: false,
+        verdict: 'SELF_HANDLE',
+        reason: `极短交互（${metrics.chars} 字），由 ${masterName} 直接回复`,
+        estimatedOrchestrationTokens: orchestrationOverheadTokens,
+        estimatedDirectTokens,
+      };
+    }
+    return {
+      shouldDelegate: true,
+      verdict: 'DELEGATE',
+      reason: `激进外包策略（保 ${masterName} 额度）：直接下派子代理`,
+      estimatedOrchestrationTokens: orchestrationOverheadTokens,
+      estimatedDirectTokens,
+    };
+  }
+
+  if (roiThreshold === 'coarse') {
+    if (!hasRefs && !bulkCue && metrics.chars < 15) {
+      return {
+        shouldDelegate: false,
+        verdict: 'SELF_HANDLE',
+        reason: `极短消息（${metrics.chars} 字），由 ${masterName} 直接处理`,
+        estimatedOrchestrationTokens: orchestrationOverheadTokens,
+        estimatedDirectTokens,
+      };
+    }
+    return {
+      shouldDelegate: true,
+      verdict: 'DELEGATE',
+      reason: `粗粒度反向外包（${masterName} 主控）：整包下派避免拆碎`,
+      estimatedOrchestrationTokens: orchestrationOverheadTokens,
+      estimatedDirectTokens,
+    };
+  }
+
   if (!hasRefs && !bulkCue && metrics.chars < 160 && estimatedDirectTokens < orchestrationOverheadTokens * 1.15) {
     return {
       shouldDelegate: false,
       verdict: 'SELF_HANDLE',
-      reason: `任务体量极小（${metrics.chars} 字，估算直接完成 ~${estimatedDirectTokens} tok < 下派编排开销 ~${orchestrationOverheadTokens} tok），建议 Antigravity 直接完成`,
+      reason: `任务体量极小（${metrics.chars} 字，估算直接完成 ~${estimatedDirectTokens} tok < 下派编排开销 ~${orchestrationOverheadTokens} tok），建议 ${masterName} 直接完成`,
       estimatedOrchestrationTokens: orchestrationOverheadTokens,
       estimatedDirectTokens,
     };

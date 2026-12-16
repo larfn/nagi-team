@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -30,6 +31,8 @@ import {
   loadCustomProfiles,
   loadUsageLedger,
   mutateConfigLocked,
+  normalizeMasterChannel,
+  normalizeRoiThreshold,
   renderTeamMarkdown,
   saveConfig,
   saveCustomProfile,
@@ -104,6 +107,7 @@ function readUiHtml() {
 }
 
 async function buildDashboardState({ activeProbe = false, syncCodex = true, promoteFlagship = false, cbSlotId } = {}) {
+  if (SUBAGENT_LOCKED) syncCodex = false;
   let config = loadConfig(DEFAULT_CONFIG_PATH);
   let codexSyncInfo = null;
   if (syncCodex && !config._configCorrupt) {
@@ -394,6 +398,27 @@ function patchDashboardConfig(patch) {
           cfg.budgetMode = patch.budgetMode;
           return cfg;
         }
+        case 'set-master-channel': {
+          const next = normalizeMasterChannel(patch.masterChannel);
+          if (String(patch.masterChannel || '').trim().toLowerCase() !== next) {
+            throw new Error(`无效主控渠道：${patch.masterChannel}`);
+          }
+          cfg.masterChannel = next;
+          return cfg;
+        }
+        case 'set-roi-threshold': {
+          const next = normalizeRoiThreshold(patch.roiThreshold);
+          if (String(patch.roiThreshold || '').trim().toLowerCase() !== next) {
+            throw new Error(`无效 ROI 门控策略：${patch.roiThreshold}`);
+          }
+          cfg.roiThreshold = next;
+          return cfg;
+        }
+        case 'set-self-block': {
+          if (typeof patch.selfBlock !== 'boolean') throw new Error('set-self-block 的 selfBlock 必须是布尔值');
+          cfg.selfBlock = patch.selfBlock;
+          return cfg;
+        }
         default:
           throw new Error(`不支持的配置补丁操作：${patch?.op}`);
       }
@@ -468,7 +493,7 @@ function readResultFile(dir, name) {
 }
 
 const server = new Server(
-  { name: 'nagi-team-control-panel', version: '2.5.1' },
+  { name: 'nagi-team-control-panel', version: '2.6.0' },
   { capabilities: { resources: {}, tools: {} } },
 );
 
@@ -501,8 +526,40 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
   };
 });
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: [
+const IS_SUBAGENT_PROCESS = process.env.NAGI_IS_SUBAGENT === '1';
+const SUBAGENT_LOCKED = IS_SUBAGENT_PROCESS;
+const SUBAGENT_HIDDEN_TOOLS = new Set(['nagi_dispatch', 'nagi_dispatch_batch']);
+const SUBAGENT_BLOCKED_INTERNAL_TOOLS = new Set([
+  'nagi_dispatch',
+  'nagi_dispatch_batch',
+  'nagi_run_arena',
+  'nagi_adopt_arena_result',
+  'nagi_delete_arena',
+  'nagi_resume_run',
+  'nagi_kill_run',
+  'nagi_kill_all_runs',
+  'nagi_safe_shutdown',
+  'nagi_save_config',
+  'nagi_patch_config',
+  'nagi_apply_profile',
+  'nagi_save_profile',
+  'nagi_delete_profile',
+  'nagi_import_config',
+  'nagi_reset_defaults',
+  'nagi_sync_codex_models',
+  'nagi_apply_scanned_models',
+  'nagi_calibrate_cb_quota',
+  'nagi_capture_cb_account',
+  'nagi_switch_cb_account',
+  'nagi_remove_cb_account',
+  'nagi_rename_cb_account',
+  'nagi_cb_checkin_all',
+  'nagi_cb_checkin_mark',
+  'nagi_reset_health',
+  'nagi_clear_sticky_avoidance',
+]);
+
+const ALL_SERVER_TOOLS = [
     // === 1. 主控可见工具（6 个精简入口） ===
     {
       name: 'open_nagi_team_panel',
@@ -515,6 +572,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: 'string',
             enum: ['quotas', 'agents', 'tasks', 'arena', 'health'],
             description: '可选默认打开的标签页',
+          },
+          openBrowser: {
+            type: 'boolean',
+            description: '可选：强制通过本机 HTTP 独立小窗打开面板（适用于不支持内嵌 Webview 的终端宿主）',
           },
         },
       },
@@ -564,14 +625,15 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         required: ['tasks'],
         properties: {
           label: { type: 'string', description: '整条 DAG 流水线短标题（可选）' },
-          maxConcurrency: { type: 'number', description: '最大并发节点数（默认 3，范围 1-6）' },
+          maxNodes: { type: 'number', description: '单批最大节点数（默认 16，范围 1-16）' },
+          maxConcurrency: { type: 'number', description: '最大同时并发数（默认 3，范围 1-5）' },
           maxUpstreamChars: { type: 'number', description: '单个上游节点注入正文字符上限（默认 3000）' },
           failFast: { type: 'boolean', description: '任意节点失败后是否跳过所有未启动节点（默认 false）' },
           dryRun: { type: 'boolean', description: '只读预演模式：不拉起子进程不扣费，直接返回拓扑分层、实际命中路线与写冲突提示' },
           cwd: { type: 'string', description: '默认工作目录（可选）' },
           tasks: {
             type: 'array',
-            description: 'DAG 任务节点列表（最多 20 个）',
+            description: 'DAG 任务节点列表（默认最多 16 个，可由 maxNodes 收紧）',
             items: {
               type: 'object',
               required: ['id', 'prompt'],
@@ -734,7 +796,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
       _meta: { ui: { visibility: ['app'] } },
     },
-  ],
+];
+
+server.setRequestHandler(ListToolsRequestSchema, async () => ({
+  tools: SUBAGENT_LOCKED
+    ? ALL_SERVER_TOOLS.filter((t) => !SUBAGENT_HIDDEN_TOOLS.has(t.name))
+    : ALL_SERVER_TOOLS,
 }));
 
 const GATEWAY_TO_INTERNAL = {
@@ -868,14 +935,237 @@ function unwrapGatewayRequest(rawName, rawArgs = {}) {
   throw new Error(`Unknown tool: ${rawName}`);
 }
 
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  const { name, args } = unwrapGatewayRequest(request.params.name, request.params.arguments);
+const HTTP_RPC_ALLOWED_TOOLS = new Set([
+  'nagi_config_manage',
+  'nagi_registry_ops',
+  'nagi_runtime_ops',
+  'nagi_arena_ops',
+  'nagi_toggle_hud',
+]);
+const NON_WEBVIEW_CLIENT_RE = /^(claude|codex|opencode|cursor|windsurf|cline|aider|goose)/i;
+const MAX_HTTP_RPC_BODY_BYTES = 256 * 1024;
+const LAUNCH_CODE_TTL_MS = 60_000;
+const pendingLaunchCodes = new Map();
+let localPanelServer = null;
+let localPanelPort = null;
+
+function issuePanelLaunchCode() {
+  const now = Date.now();
+  for (const [k, exp] of pendingLaunchCodes.entries()) {
+    if (exp <= now) pendingLaunchCodes.delete(k);
+  }
+  const code = crypto.randomBytes(18).toString('hex');
+  pendingLaunchCodes.set(code, now + LAUNCH_CODE_TTL_MS);
+  return code;
+}
+
+function consumePanelLaunchCode(code) {
+  if (typeof code !== 'string' || !code) return false;
+  const now = Date.now();
+  for (const [k, exp] of pendingLaunchCodes.entries()) {
+    if (exp <= now) pendingLaunchCodes.delete(k);
+  }
+  const exp = pendingLaunchCodes.get(code);
+  if (!exp || exp <= now) return false;
+  pendingLaunchCodes.delete(code);
+  return true;
+}
+
+function isNonWebviewHost() {
+  if (process.env.NAGI_PANEL_HTTP_FALLBACK === '1') return true;
+  try {
+    const caps = server.getClientCapabilities?.() || {};
+    if (caps?.extensions?.['io.modelcontextprotocol/ui'] || caps?.experimental?.ui) return false;
+    const info = server.getClientVersion?.() || {};
+    return NON_WEBVIEW_CLIENT_RE.test(String(info.name || ''));
+  } catch {
+    return false;
+  }
+}
+
+function readHttpJsonBody(req, maxBytes = MAX_HTTP_RPC_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    req.on('data', (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        settled = true;
+        reject(Object.assign(new Error('请求体超过 256 KiB 限制'), { statusCode: 413 }));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8').trim();
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch {
+        reject(Object.assign(new Error('无效的 JSON 请求体'), { statusCode: 400 }));
+      }
+    });
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
+
+async function ensureLocalPanelServer() {
+  if (localPanelServer && localPanelPort) {
+    return { port: localPanelPort, baseUrl: `http://127.0.0.1:${localPanelPort}` };
+  }
+  const srv = http.createServer(async (req, res) => {
+    const sendJson = (code, data) => {
+      res.writeHead(code, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      });
+      res.end(JSON.stringify(data));
+    };
+    try {
+      const baseOrigin = `http://127.0.0.1:${localPanelPort}`;
+      const url = new URL(req.url || '/', baseOrigin);
+      if (req.method === 'GET' && url.pathname === '/') {
+        const launchCode = url.searchParams.get('launch') || '';
+        const fallbackToken = url.searchParams.get('token') || '';
+        let authorized = consumePanelLaunchCode(launchCode);
+        if (!authorized && fallbackToken) {
+          try {
+            verifyPanelToken(fallbackToken);
+            authorized = true;
+          } catch {
+            authorized = false;
+          }
+        }
+        if (!authorized) {
+          res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+          res.end('403 未授权：无效或已过期的面板启动凭证');
+          return;
+        }
+        const html = readUiHtml();
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+          'x-frame-options': 'DENY',
+        });
+        res.end(html);
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/rpc') {
+        const origin = req.headers.origin;
+        if (origin && origin !== baseOrigin) {
+          sendJson(403, { isError: true, error: '403 跨源请求已拒绝' });
+          return;
+        }
+        const body = await readHttpJsonBody(req);
+        const toolName = typeof body?.name === 'string' ? body.name.trim() : '';
+        if (!HTTP_RPC_ALLOWED_TOOLS.has(toolName)) {
+          sendJson(403, { isError: true, error: `403 本地 HTTP 面板仅允许调用受控网关工具：${toolName || '(空)'}` });
+          return;
+        }
+        const rawArgs = isPlainObject(body?.arguments) ? { ...body.arguments } : {};
+        const headerToken = typeof req.headers['x-nagi-panel-token'] === 'string' ? req.headers['x-nagi-panel-token'] : '';
+        const token = typeof rawArgs.panelToken === 'string' && rawArgs.panelToken ? rawArgs.panelToken : headerToken;
+        verifyPanelToken(token);
+        if (toolName !== 'nagi_toggle_hud') rawArgs.panelToken = token;
+        const result = await executeToolRequest(toolName, rawArgs);
+        sendJson(200, result);
+        return;
+      }
+      sendJson(404, { isError: true, error: 'Not Found' });
+    } catch (err) {
+      const code = Number(err?.statusCode) || (/^403\b/.test(String(err?.message || '')) ? 403 : 500);
+      sendJson(code, { isError: true, error: err?.message || String(err), content: [{ type: 'text', text: err?.message || String(err) }] });
+    }
+  });
+  await new Promise((resolve, reject) => {
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      localPanelPort = typeof addr === 'object' && addr ? addr.port : null;
+      localPanelServer = srv;
+      if (typeof srv.unref === 'function') srv.unref();
+      resolve();
+    });
+  });
+  return { port: localPanelPort, baseUrl: `http://127.0.0.1:${localPanelPort}` };
+}
+
+function launchStandalonePanelWindow(url) {
+  if (process.env.NAGI_NO_AUTO_BROWSER === '1') {
+    return { launched: false, method: 'suppressed' };
+  }
+  if (process.platform === 'win32') {
+    const edgeCandidates = [
+      path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    ];
+    const edgePath = edgeCandidates.find((p) => fs.existsSync(p));
+    const spawnFallbackBrowser = () => {
+      try {
+        const fb = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/c', 'start', '', url], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+        fb.on('error', () => {});
+        fb.unref();
+      } catch {}
+    };
+    try {
+      if (edgePath) {
+        const child = spawn(edgePath, [`--app=${url}`, '--window-size=1120,760'], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: false,
+        });
+        child.on('error', () => spawnFallbackBrowser());
+        child.unref();
+        return { launched: true, method: 'msedge-app' };
+      }
+      spawnFallbackBrowser();
+      return { launched: true, method: 'default-browser' };
+    } catch (err) {
+      return { launched: false, method: 'failed', error: err.message };
+    }
+  }
+  return { launched: false, method: 'unsupported-os' };
+}
+
+server.setRequestHandler(CallToolRequestSchema, async (request) =>
+  executeToolRequest(request.params.name, request.params.arguments),
+);
+
+async function executeToolRequest(rawName, rawArgs) {
+  const { name, args } = unwrapGatewayRequest(rawName, rawArgs);
+
+  if (SUBAGENT_LOCKED && SUBAGENT_BLOCKED_INTERNAL_TOOLS.has(name)) {
+    throw new Error(`403 防递归隔离已锁定：子代理进程（NAGI_IS_SUBAGENT=1）禁止调用 ${name}`);
+  }
 
   if (name === 'open_nagi_team_panel') {
     const state = await buildDashboardState({ activeProbe: false });
     if (args?.tab) state.initialTab = args.tab;
+    let extraNote = '';
+    if (args?.openBrowser === true || isNonWebviewHost()) {
+      const { baseUrl } = await ensureLocalPanelServer();
+      const launchCode = issuePanelLaunchCode();
+      const tabParam = args?.tab ? `&tab=${encodeURIComponent(String(args.tab))}` : '';
+      const panelUrl = `${baseUrl}/?launch=${encodeURIComponent(launchCode)}${tabParam}`;
+      const launch = launchStandalonePanelWindow(panelUrl);
+      state.localPanel = { url: panelUrl, baseUrl, oneTimeLaunch: true, ...launch };
+      extraNote = `\n本地独立面板地址（一次性启动链接，60 秒内有效）：${panelUrl}`;
+    }
     return {
-      content: [{ type: 'text', text: summarizeForModel(state) }],
+      content: [{ type: 'text', text: `${summarizeForModel(state)}${extraNote}` }],
       structuredContent: state,
     };
   }
@@ -1380,6 +1670,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const res = await runDagDispatch(
       {
         label: typeof args?.label === 'string' ? args.label : '',
+        maxNodes: args?.maxNodes,
         maxConcurrency: args?.maxConcurrency,
         maxUpstreamChars: args?.maxUpstreamChars,
         maxTotalUpstreamChars: args?.maxTotalUpstreamChars,
@@ -1575,7 +1866,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 
   throw new Error(`Unknown tool: ${name}`);
-});
+}
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
@@ -1596,8 +1887,18 @@ const codexWatcher = startCodexSessionWatcher({
     });
   },
 });
-server.onclose = () => codexWatcher.stop();
-process.once('exit', () => codexWatcher.stop());
+function cleanupServerResources() {
+  codexWatcher.stop();
+  if (localPanelServer) {
+    try {
+      localPanelServer.close();
+    } catch {}
+    localPanelServer = null;
+    localPanelPort = null;
+  }
+}
+server.onclose = cleanupServerResources;
+process.once('exit', cleanupServerResources);
 
 // Lightweight async startup housekeeping: reap dead locks & prune aged run directories without slowing cold start.
 const pruneTimer = setTimeout(() => {

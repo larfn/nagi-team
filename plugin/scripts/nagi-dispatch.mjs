@@ -12,6 +12,7 @@ import {
   evaluateQuotaPolicy,
   createDefaultCodexPolicy,
   isModelActive,
+  isSameOriginAsMaster,
   resolveTaskBudgetMode,
   loadConfig,
   loadUsageLedger,
@@ -61,9 +62,17 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 function spawnNodeAsync(args, { cwd, env } = {}) {
   return new Promise((resolve) => {
     const started = Date.now();
+    const baseEnv = env || process.env;
+    const alreadySub = baseEnv.NAGI_IS_SUBAGENT === '1';
+    const prevDepth = Math.max(0, Number.parseInt(baseEnv.NAGI_SUBAGENT_DEPTH || '0', 10) || 0);
+    const subagentDepth = alreadySub ? Math.max(1, prevDepth) : prevDepth + 1;
     const child = spawn(process.execPath, args, {
       cwd: cwd || process.cwd(),
-      env: env || process.env,
+      env: {
+        ...baseEnv,
+        NAGI_IS_SUBAGENT: '1',
+        NAGI_SUBAGENT_DEPTH: String(subagentDepth),
+      },
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -449,6 +458,14 @@ export async function runUnifiedDispatch({
   runnerOverride = null,
 } = {}) {
   const config = loadConfig(configPath);
+  if (process.env.NAGI_IS_SUBAGENT === '1' && config.selfBlock !== false) {
+    const { ticket, markdown } = formatDeliveryTicket({
+      status: 'FAIL',
+      summary: '检测到子代理进程（NAGI_IS_SUBAGENT=1），已触发防递归隔离拦截，禁止嵌套派单',
+      risks: '同源递归已阻断',
+    });
+    return { ok: false, verdict: 'RECURSION_BLOCKED', exitCode: 4, reason: '防递归隔离已拦截', ticket, ticketMarkdown: markdown };
+  }
   if (!config.enabled) {
     const { ticket, markdown } = formatDeliveryTicket({
       status: 'FAIL',
@@ -547,12 +564,14 @@ export async function runUnifiedDispatch({
     refs: expanded.resolvedRefs,
     mode,
     scope,
+    roiThreshold: config.roiThreshold || 'balanced',
+    masterChannel: config.masterChannel || 'antigravity',
   });
   if (!roi.shouldDelegate) {
     const { ticket, markdown } = formatDeliveryTicket({
       status: 'SELF_HANDLE',
       summary: roi.reason,
-      risks: '无（按 ROI 策略交由 Antigravity 直接完成更省时省 Token）',
+      risks: '无（按 ROI 策略交由当前主控直接完成更省时省 Token）',
     });
     return {
       ok: true,
@@ -588,6 +607,14 @@ export async function runUnifiedDispatch({
   if (mode === 'rw') {
     const writable = candidateChain.filter((r) => r.startsWith('codex/') || r.startsWith('codebuddy/'));
     candidateChain = writable;
+  }
+
+  // Demote same-origin subagent routes when masterChannel != antigravity (unless user explicitly requested a model/routes)
+  if (!model && !hasRoutes && config.masterChannel && config.masterChannel !== 'antigravity') {
+    const modelMap = new Map((config.models || []).map((m) => [m.id, m]));
+    const nonSame = candidateChain.filter((r) => !isSameOriginAsMaster(config.masterChannel, r, modelMap.get(r)));
+    const same = candidateChain.filter((r) => isSameOriginAsMaster(config.masterChannel, r, modelMap.get(r)));
+    candidateChain = [...nonSame, ...same];
   }
 
   // The general sorter revives the earliest cooling route. Never revive direct HTTP routes.
@@ -680,8 +707,11 @@ export async function runUnifiedDispatch({
   const executor = runnerOverride || defaultExecuteSingleRoute;
   const timeouts = resolvedTask?.timeouts || TIMEOUT_PRESETS[resolvedTask?.timeoutPreset] || TIMEOUT_PRESETS.coding;
   const cp = { ...createDefaultCodexPolicy(), ...config.codexPolicy };
+  const subagentDepth = Math.max(0, Number.parseInt(process.env.NAGI_SUBAGENT_DEPTH || '0', 10) || 0) + 1;
   const env = {
     ...process.env,
+    NAGI_IS_SUBAGENT: '1',
+    NAGI_SUBAGENT_DEPTH: String(subagentDepth),
     NAGI_PARENT_RUN_ID: activeRun.runId,
     NAGI_RUNTIME_DIR: path.resolve(runtimeDir),
     NAGI_TEAM_CONFIG_PATH: path.resolve(configPath),

@@ -7,6 +7,7 @@ import {
   DEFAULT_USAGE_LEDGER_PATH,
   evaluateQuotaPolicy,
   isModelActive,
+  isSameOriginAsMaster,
   loadConfig,
   loadUsageLedger,
   matchTaskRouteHint,
@@ -18,7 +19,11 @@ import { collectAllQuotas } from './quota-probe.mjs';
 import { createActiveRun, deriveTaskLabel, killActiveRun, recordDispatchTrace } from './run-tracker.mjs';
 import { finalizeDrainIfIdle, runUnifiedDispatch } from '../nagi-dispatch.mjs';
 
-const MAX_DAG_NODES = 20;
+export const MAX_DAG_NODES = 16;
+export const DEFAULT_MAX_DAG_NODES = 16;
+export const MAX_DAG_CONCURRENCY = 5;
+export const DEFAULT_MAX_DAG_CONCURRENCY = 3;
+export const RECOMMENDED_MAX_DAG_DEPTH = 3;
 // P1-01: Must start with alphanumeric, no '..', cannot end with '.'
 const NODE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$/;
 
@@ -84,18 +89,26 @@ export function validateDagSpec(spec, { allowInternalPrivileges = false } = {}) 
   if (!Array.isArray(rawTasks) || rawTasks.length === 0) {
     throw new Error('tasks 必须是非空数组');
   }
-  if (rawTasks.length > MAX_DAG_NODES) {
-    throw new Error(`单次 DAG 最多支持 ${MAX_DAG_NODES} 个节点，当前为 ${rawTasks.length} 个`);
+  let maxNodes = DEFAULT_MAX_DAG_NODES;
+  if (spec.maxNodes !== undefined) {
+    const mn = Number(spec.maxNodes);
+    if (!Number.isFinite(mn) || mn < 1 || mn > MAX_DAG_NODES) {
+      throw new Error(`maxNodes 无效（需 1-${MAX_DAG_NODES} 整数）: ${spec.maxNodes}`);
+    }
+    maxNodes = Math.floor(mn);
+  }
+  if (rawTasks.length > maxNodes) {
+    throw new Error(`单次 DAG 最多支持 ${maxNodes} 个节点（硬上限 ${MAX_DAG_NODES}），当前为 ${rawTasks.length} 个`);
   }
 
-  // P2-01: Enforce integer concurrency strictly in [1, 6]
-  let maxConcurrency = 3;
+  // Decoupled concurrency cap strictly in [1, 5] (default 3) to avoid rate-limit storms & Windows process overload
+  let maxConcurrency = DEFAULT_MAX_DAG_CONCURRENCY;
   if (spec.maxConcurrency !== undefined) {
     const n = Number(spec.maxConcurrency);
     if (!Number.isFinite(n) || n < 1) {
-      throw new Error(`maxConcurrency 无效（需 1-6 整数）: ${spec.maxConcurrency}`);
+      throw new Error(`maxConcurrency 无效（需 1-${MAX_DAG_CONCURRENCY} 整数）: ${spec.maxConcurrency}`);
     }
-    maxConcurrency = Math.min(6, Math.max(1, Math.floor(n)));
+    maxConcurrency = Math.min(MAX_DAG_CONCURRENCY, Math.max(1, Math.floor(n)));
   }
 
   const maxUpstreamChars =
@@ -232,12 +245,20 @@ export function validateDagSpec(spec, { allowInternalPrivileges = false } = {}) 
     throw new Error(`检测到 DAG 环依赖，涉及节点: ${cycleNodes.join(', ')}`);
   }
 
+  const maxDepth = Math.max(0, ...depth.values());
+  const depthWarning = maxDepth >= RECOMMENDED_MAX_DAG_DEPTH
+    ? `当前 DAG 拓扑深度为 ${maxDepth + 1} 层（建议 ≤ ${RECOMMENDED_MAX_DAG_DEPTH} 层，做宽不做深，长链路建议分阶段收单确认）`
+    : null;
+
   return {
     nodes,
     byId,
     dependents,
     topoOrder,
     depth,
+    maxDepth,
+    depthWarning,
+    maxNodes,
     maxConcurrency,
     maxUpstreamChars,
     maxTotalUpstreamChars,
@@ -522,6 +543,11 @@ export async function previewDagPlan(
     if (node.mode === 'rw') {
       activeChain = activeChain.filter((r) => r.startsWith('codex/') || r.startsWith('codebuddy/'));
     }
+    if (!node.model && config.masterChannel && config.masterChannel !== 'antigravity') {
+      const nonSame = activeChain.filter((r) => !isSameOriginAsMaster(config.masterChannel, r, modelMetaById.get(r)));
+      const same = activeChain.filter((r) => isSameOriginAsMaster(config.masterChannel, r, modelMetaById.get(r)));
+      activeChain = [...nonSame, ...same];
+    }
 
     const ordered = orderRoutesByHealth(activeChain, health);
     const coolingSkipped = (ordered.skipped || []).map((x) => (typeof x === 'string' ? x : x.route));
@@ -590,9 +616,10 @@ export async function previewDagPlan(
 
   const lines = [
     `### Nagi DAG 执行预演（Dry-Run · 未实际扣费）`,
-    `- **流水线**: ${plan.label} ｜ 共 ${previewNodes.length} 节点 ｜ 最大并发 ${plan.maxConcurrency} ｜ failFast=${plan.failFast ? '开' : '关'}`,
+    `- **流水线**: ${plan.label} ｜ 共 ${previewNodes.length}/${plan.maxNodes} 节点 ｜ 最大并发 ${plan.maxConcurrency} ｜ failFast=${plan.failFast ? '开' : '关'}`,
     `- **全局开关**: ${config.enabled ? (config.draining ? '🟡 Drain 优雅停机中' : '🟢 已开启') : '🔴 已关闭（实际派发将被拦截）'} ｜ 预算模式: \`${config.budgetMode}\``,
     `- **拓扑分层**: ${layers.map((ids, d) => `L${d}[${ids.join(', ')}]`).join(' → ')}`,
+    ...(plan.depthWarning ? [`- **浅层链路提示**: ⚠️ ${plan.depthWarning}`] : []),
     '',
     '| 节点 | 层级 | 依赖 | 模式 | 预计命中路线 | 计费标签 | 跳过/备选说明 |',
     '| --- | --- | --- | --- | --- | --- | --- |',

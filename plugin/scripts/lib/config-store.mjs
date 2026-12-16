@@ -121,6 +121,45 @@ function omitApiKey(key, value) {
   return value;
 }
 
+export const VALID_MASTER_CHANNELS = ['antigravity', 'codex', 'opencode', 'dsh'];
+export const VALID_ROI_THRESHOLDS = ['balanced', 'aggressive', 'coarse'];
+export const MASTER_CHANNEL_LABELS = {
+  antigravity: 'Antigravity',
+  codex: 'Codex',
+  opencode: 'OpenCode',
+  dsh: 'DSH / 免费池',
+};
+
+export function normalizeMasterChannel(value) {
+  const v = String(value || '').trim().toLowerCase();
+  return VALID_MASTER_CHANNELS.includes(v) ? v : 'antigravity';
+}
+
+export function normalizeRoiThreshold(value) {
+  const v = String(value || '').trim().toLowerCase();
+  return VALID_ROI_THRESHOLDS.includes(v) ? v : 'balanced';
+}
+
+export function isSameOriginAsMaster(masterChannel, routeId, modelMeta = null) {
+  const mc = normalizeMasterChannel(masterChannel);
+  if (mc === 'antigravity') return false;
+  const rt = String(routeId || '');
+  const ch = String(modelMeta?.channel || '');
+  if (mc === 'codex') {
+    return ch === 'codex' || rt.startsWith('codex/');
+  }
+  if (mc === 'opencode' || mc === 'dsh') {
+    return (
+      ch === 'ofm-kilo' ||
+      ch === 'ofm-eac' ||
+      ch === 'ofm-minimax' ||
+      rt.startsWith('our-free-model/') ||
+      rt.startsWith('minimax/')
+    );
+  }
+  return false;
+}
+
 export function createDefaultConfig() {
   return {
     version: 1,
@@ -129,6 +168,9 @@ export function createDefaultConfig() {
     autoDelegate: true,
     draining: false,
     budgetMode: 'all', // 'all' | 'free-only' | 'low-cost'
+    masterChannel: 'antigravity', // 'antigravity' | 'codex' | 'opencode' | 'dsh'
+    roiThreshold: 'balanced', // 'balanced' | 'aggressive' | 'coarse'
+    selfBlock: true,
     activeProfileId: 'sprint-full',
     quotaPolicy: createDefaultQuotaPolicy(),
     codexPolicy: createDefaultCodexPolicy(),
@@ -383,10 +425,13 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH) {
       const raw = fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '');
       const parsed = JSON.parse(raw, omitApiKey);
       if (parsed && typeof parsed === 'object' && Array.isArray(parsed.models) && Array.isArray(parsed.tasks)) {
-        // Backfill v2.2/v2.3 fields seamlessly for existing configs.
+        // Backfill v2.2/v2.3/v2.6 fields seamlessly for existing configs.
         if (typeof parsed.revision !== 'number') parsed.revision = 1;
         if (typeof parsed.autoDelegate !== 'boolean') parsed.autoDelegate = true;
         if (typeof parsed.draining !== 'boolean') parsed.draining = false;
+        parsed.masterChannel = normalizeMasterChannel(parsed.masterChannel);
+        parsed.roiThreshold = normalizeRoiThreshold(parsed.roiThreshold);
+        if (typeof parsed.selfBlock !== 'boolean') parsed.selfBlock = true;
         parsed.quotaPolicy = { ...createDefaultQuotaPolicy(), ...(parsed.quotaPolicy || {}) };
         const rawCp = parsed.codexPolicy || {};
         // Smoothly upgrade legacy default 90/180/600/3 timeout windows to v2.4.0 resilient windows
@@ -589,8 +634,10 @@ export function evaluateTaskRoute(config, task, { health = null, nowMs = Date.no
   let coolingCount = 0;
   let disabledCount = 0;
 
-  const nodes = chain.map((routeId, idx) => {
+  const masterChannel = normalizeMasterChannel(overrides.masterChannel ?? config?.masterChannel);
+  const rawNodes = chain.map((routeId, idx) => {
     const model = config.models?.find((m) => m.id === routeId) || null;
+    const sameOriginMaster = isSameOriginAsMaster(masterChannel, routeId, model);
     const act = isModelActive(config, routeId, effectiveOverrides);
     if (!act.active) {
       disabledCount += 1;
@@ -598,6 +645,7 @@ export function evaluateTaskRoute(config, task, { health = null, nowMs = Date.no
         routeId,
         index: idx,
         label: model?.label || routeId,
+        sameOriginMaster,
         status: act.gatewayBlocked ? 'gateway-offline' : 'disabled',
         reason: resolvedBudget.softCapDowngraded && /过滤/.test(act.reason) ? `软上限降级 · ${act.reason}` : act.reason,
         isEffectivePrimary: false,
@@ -612,6 +660,7 @@ export function evaluateTaskRoute(config, task, { health = null, nowMs = Date.no
         routeId,
         index: idx,
         label: model?.label || routeId,
+        sameOriginMaster,
         status: 'cooling-down',
         reason: hEntry.lastCategory || 'cooldown',
         remainingSec: Math.ceil((untilMs - nowMs) / 1000),
@@ -619,19 +668,34 @@ export function evaluateTaskRoute(config, task, { health = null, nowMs = Date.no
       };
     }
 
-    const isFirst = effectiveIndex === -1;
-    if (isFirst) {
-      effectiveIndex = idx;
-      effectiveRoute = routeId;
-    }
     return {
       routeId,
       index: idx,
       label: model?.label || routeId,
-      status: isFirst ? 'effective' : 'backup-ready',
-      reason: isFirst ? '实际生效 #1' : '可用备选',
-      isEffectivePrimary: isFirst,
+      sameOriginMaster,
+      status: 'backup-ready',
+      reason: sameOriginMaster ? '[主控同源] 默认降权' : '可用备选',
+      isEffectivePrimary: false,
     };
+  });
+
+  // Auto-demote same-origin subagent routes behind non-same-origin ready routes when masterChannel != antigravity
+  let chosenPos = rawNodes.findIndex((n) => n.status === 'backup-ready' && !n.sameOriginMaster);
+  if (chosenPos === -1) {
+    chosenPos = rawNodes.findIndex((n) => n.status === 'backup-ready');
+  }
+  const nodes = rawNodes.map((n, pos) => {
+    if (pos === chosenPos) {
+      effectiveIndex = n.index;
+      effectiveRoute = n.routeId;
+      return {
+        ...n,
+        status: 'effective',
+        reason: n.sameOriginMaster ? '[主控同源] 兜底生效 #1' : '实际生效 #1',
+        isEffectivePrimary: true,
+      };
+    }
+    return n;
   });
 
   const configuredPrimary = chain[0] || null;
@@ -832,6 +896,16 @@ export function renderAgentsRulesMarkdown(config) {
     'free-only': '仅免费',
     'low-cost': '低倍率',
   };
+  const roiLabels = {
+    balanced: '均衡门控',
+    aggressive: '极度激进外包（保主控额度）',
+    coarse: '反向粗粒度外包（防弱主控拆碎）',
+  };
+  const masterChannel = normalizeMasterChannel(config?.masterChannel);
+  const masterLabel = MASTER_CHANNEL_LABELS[masterChannel] || 'Antigravity';
+  const roiThreshold = normalizeRoiThreshold(config?.roiThreshold);
+  const roiLabel = roiLabels[roiThreshold] || '均衡门控';
+  const selfBlock = config?.selfBlock !== false;
   const budgetLabel = budgetLabels[config?.budgetMode] || config?.budgetMode || 'all';
   const enabled = config?.enabled !== false;
   const draining = Boolean(config?.draining);
@@ -840,22 +914,31 @@ export function renderAgentsRulesMarkdown(config) {
   let statusHeader;
   let triggerRule;
   if (!enabled) {
-    statusHeader = '> **当前模式**：🔴 **总开关已关闭（单兵模式）** — 请由 Antigravity 直接独立完成任务，**不要**主动调用 `nagi_dispatch`（除非用户本轮显式要求重新开启或指定调用）。';
+    statusHeader = `> **当前模式**：🔴 **总开关已关闭（单兵模式）** — 请由 ${masterLabel} 直接独立完成任务，**不要**主动调用 \`nagi_dispatch\`（除非用户本轮显式要求重新开启或指定调用）。`;
     triggerRule = '1. **单兵静默**：总开关关闭期间不主动派单，零额外开销。';
   } else if (draining) {
-    statusHeader = '> **当前模式**：🟡 **优雅停机中（Drain）** — 暂停接收新子任务派单，请由 Antigravity 直接处理新请求直至现有子任务收尾。';
+    statusHeader = `> **当前模式**：🟡 **优雅停机中（Drain）** — 暂停接收新子任务派单，请由 ${masterLabel} 直接处理新请求直至现有子任务收尾。`;
     triggerRule = '1. **停机保护**：Drain 期间不再发起新派单。';
   } else if (autoDelegate) {
-    statusHeader = `> **当前模式**：🟢 **已开启 · 默认自动协同**（预算：${budgetLabel}） — **无需用户口头要求**，只要满足下方 A 档任务特征，默认直接调用 \`nagi_dispatch\` 派发子代理！`;
-    triggerRule = `1. **默认自动分流（无需用户主动提醒）**：
+    statusHeader = `> **当前模式**：🟢 **已开启 · 默认自动协同**（主控：${masterLabel} ｜ 策略：${roiLabel} ｜ 预算：${budgetLabel}） — **无需用户口头要求**，符合派单特征即直接调用 \`nagi_dispatch\`！`;
+    if (roiThreshold === 'aggressive') {
+      triggerRule = `1. **激进外包分流（保 ${masterLabel} 额度）**：
+   - **默认外包**：读 2+ 文件、写 20 行以上脚本、检索、初稿与分析一律调用 \`nagi_dispatch\` 外包给异源免费池 / CodeBuddy；${masterLabel} 仅负责拆任务与拍板。
+   - **同源防套娃**：与主控同源的子通道默认降权，并强制开启 \`selfBlock\`（\`NAGI_IS_SUBAGENT=1\`）。`;
+    } else if (roiThreshold === 'coarse') {
+      triggerRule = `1. **反向粗粒度外包（单次 1~2 步）**：
+   - **整包下派**：禁止把复杂需求拆碎，直接整包交给 CodeBuddy 高档位或 Codex 余量完成；${masterLabel} 仅负责传话与简单汇总。`;
+    } else {
+      triggerRule = `1. **默认自动分流（无需用户主动提醒）**：
    - **A 档（默认主动调 \`nagi_dispatch\`）**：独立编写/重构较长代码、脚本、测试或页面（预计 >80 行或多文件）；长文档/报告/演讲稿/翻译/多材料对比；可并行的 2+ 独立子任务；疑难排错、深度代码检阅、架构评审或看图分析。
-   - **B 档（Antigravity 直接秒做）**：简短对话问答/概念解释；1~10 行小改或配置微调；强依赖本机交互环境/浏览器/IDE 操作。`;
+   - **B 档（${masterLabel} 直接秒做）**：简短对话问答/概念解释；1~10 行小改或配置微调；强依赖本机交互环境/浏览器/IDE 操作。`;
+    }
   } else {
-    statusHeader = `> **当前模式**：🟡 **已开启 · 按需派单**（预算：${budgetLabel}） — 仅在用户明确要求下派、指定模型或遇到疑难/专长任务时调用 \`nagi_dispatch\`。`;
-    triggerRule = '1. **按需触发**：用户显式要求下派/指定模型、疑难问题/第二意见、看图/长文档/多文件并行时调用 `nagi_dispatch`；其余常规任务由 Antigravity 自行完成。';
+    statusHeader = `> **当前模式**：🟡 **已开启 · 按需派单**（主控：${masterLabel} ｜ 预算：${budgetLabel}） — 仅在用户明确要求下派、指定模型或遇到疑难/专长任务时调用 \`nagi_dispatch\`。`;
+    triggerRule = `1. **按需触发**：用户显式要求下派/指定模型、疑难问题/第二意见、看图/长文档/多文件并行时调用 \`nagi_dispatch\`；其余常规任务由 ${masterLabel} 自行完成。`;
   }
 
-  return `# Nagi Team 多 Agent 协作规则（Antigravity 主控 · v${PLUGIN_VERSION}）
+  return `# Nagi Team 多 Agent 协作规则（${masterLabel} 主控 · v${PLUGIN_VERSION}）
 
 ${statusHeader}
 
@@ -864,13 +947,82 @@ ${triggerRule}
    - 单任务调用 \`nagi_dispatch\`，多阶段拓扑依赖（如先并发调研再汇总重构）单次调用 \`nagi_dispatch_batch\`（\`dependsOn\` 自动注入上游工单与摘要）；查进度用 \`nagi_run_status\`、读提纯正文用 \`nagi_read_result\`，**无需每次先 \`read_file\` 读取 \`team-config.json\` 或 \`team.md\`**。
    - 任务卡保持紧凑，大文件用 \`@file:路径#L起-L止\` 或 \`refs\` 传递，由本地脚本自动切片内联；若 \`nagi_dispatch\` 返回 \`SELF_HANDLE\` 则直接自做。
 3. **全渠道流式心跳与跨渠道接力**：
-   - CodeBuddy / Codex / DSH OFM 全部启用流式心跳 + 软超时宽限复核，避免误杀；真失败后自动跨渠道接力，可写任务已有落盘文件时阻止盲目覆盖。
-4. **运行态安全保护**：
+   - CodeBuddy / Codex / DSH OFM / 免费直连 API 全部启用流式心跳或超时控制；真失败后自动跨渠道接力，可写任务已有落盘文件时阻止盲目覆盖。
+4. **防递归与运行态安全保护**：
+   - 防同源递归隔离（\`selfBlock=${selfBlock ? 'on' : 'off'}\`）：子进程自动携带 \`NAGI_IS_SUBAGENT=1\` 并屏蔽嵌套派单工具。
    - 有子任务在跑（\`activeRuns > 0\`）时，**禁止硬关停总开关或热更新/覆盖 Nagi 插件本身**；需关停时走优雅停机（Drain）。
 5. **固定工单 + 弱验收交付**：
-   - 统一接收/输出精简 **Nagi Ticket v1**（状态/路线/用量与省下 AG 等效用量/产出/摘要/风险），主 Agent 大致浏览通过即交付，不跑重型自我验收。
-6. **可视化控制**：面板工具 \`open_nagi_team_panel\`，桌面置顶悬浮窗 \`nagi_toggle_hud\`。
+   - 统一接收/输出精简 **Nagi Ticket v1**（状态/路线/用量与省下 ${masterLabel} 等效用量/产出/摘要/风险），主 Agent 大致浏览通过即交付，不跑重型自我验收。
+6. **可视化控制**：面板工具 \`open_nagi_team_panel\`（无 Webview 宿主自动降级本机 HTTP 独立小窗），桌面置顶悬浮窗 \`nagi_toggle_hud\`。
 `;
+}
+
+export function renderCursorRulesMdc(config) {
+  const body = renderAgentsRulesMarkdown(config);
+  return `---
+description: Nagi Team Multi-Agent Orchestration Rules
+alwaysApply: true
+---
+
+${body}`;
+}
+
+const MANAGED_BEGIN = '<!-- nagi-team:begin -->';
+const MANAGED_END = '<!-- nagi-team:end -->';
+
+export function mergeManagedRuleBlock(existingText, managedBody) {
+  const block = `${MANAGED_BEGIN}\n${String(managedBody || '').trim()}\n${MANAGED_END}`;
+  const raw = String(existingText || '');
+  if (!raw.trim()) return `${block}\n`;
+  const startIdx = raw.indexOf(MANAGED_BEGIN);
+  const endIdx = raw.indexOf(MANAGED_END);
+  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+    const before = raw.slice(0, startIdx).replace(/\s+$/, '');
+    const after = raw.slice(endIdx + MANAGED_END.length).replace(/^\s+/, '');
+    return [before, block, after].filter(Boolean).join('\n\n') + '\n';
+  }
+  return `${raw.replace(/\s+$/, '')}\n\n${block}\n`;
+}
+
+export function syncMultiTargetRules(
+  config,
+  {
+    agentsMdPath = null,
+    claudeMdPath = process.env.NAGI_CLAUDE_MD_PATH || path.join(os.homedir(), '.claude', 'CLAUDE.md'),
+    cursorMdcPath = process.env.NAGI_CURSOR_MDC_PATH || null,
+    isDefaultConfig = false,
+    extraRuleTargets = null,
+  } = {},
+) {
+  const synced = [];
+  const rulesMd = renderAgentsRulesMarkdown(config);
+  if (agentsMdPath && fs.existsSync(path.dirname(agentsMdPath))) {
+    const isPluginOwned = path.resolve(agentsMdPath) === path.resolve(DEFAULT_AGENTS_MD_PATH);
+    if (isPluginOwned || !fs.existsSync(agentsMdPath)) {
+      atomicWrite(agentsMdPath, rulesMd);
+    } else {
+      const existing = fs.readFileSync(agentsMdPath, 'utf8');
+      // Preserve user custom instructions outside the managed block
+      const nextContent = existing.includes('# Nagi Team 多 Agent 协作规则') && !existing.includes(MANAGED_BEGIN)
+        ? rulesMd
+        : mergeManagedRuleBlock(existing, rulesMd);
+      atomicWrite(agentsMdPath, nextContent);
+    }
+    synced.push(agentsMdPath);
+  }
+  const explicitTargets = Array.isArray(extraRuleTargets) ? extraRuleTargets : [];
+  const claudeTarget = explicitTargets.find((t) => t?.kind === 'claude')?.path || (isDefaultConfig ? claudeMdPath : null);
+  if (claudeTarget && fs.existsSync(path.dirname(claudeTarget))) {
+    const existing = fs.existsSync(claudeTarget) ? fs.readFileSync(claudeTarget, 'utf8') : '';
+    atomicWrite(claudeTarget, mergeManagedRuleBlock(existing, rulesMd));
+    synced.push(claudeTarget);
+  }
+  const cursorTarget = explicitTargets.find((t) => t?.kind === 'cursor')?.path || (isDefaultConfig ? cursorMdcPath : null);
+  if (cursorTarget && fs.existsSync(path.dirname(cursorTarget))) {
+    atomicWrite(cursorTarget, renderCursorRulesMdc(config));
+    synced.push(cursorTarget);
+  }
+  return synced;
 }
 
 function writeConfigUnlocked(
@@ -921,6 +1073,9 @@ function writeConfigUnlocked(
     version: 1,
     revision: Math.max(prevRevision, Number(config?.revision || 0)) + 1,
     autoDelegate: config?.autoDelegate !== false,
+    masterChannel: normalizeMasterChannel(config?.masterChannel),
+    roiThreshold: normalizeRoiThreshold(config?.roiThreshold),
+    selfBlock: config?.selfBlock !== false,
     quotaPolicy: normalizeQuotaPolicy(config?.quotaPolicy),
     codexPolicy: { ...createDefaultCodexPolicy(), ...sanitized.codexPolicy },
     updatedAt: new Date().toISOString(),
@@ -931,10 +1086,15 @@ function writeConfigUnlocked(
   if (syncMarkdown) {
     atomicWrite(teamMdPath, renderTeamMarkdown(next));
   }
-  const resolvedAgentsPath =
-    agentsMdPath || (path.resolve(configPath) === path.resolve(DEFAULT_CONFIG_PATH) ? DEFAULT_AGENTS_MD_PATH : null);
-  if (syncAgentsRules && resolvedAgentsPath && fs.existsSync(path.dirname(resolvedAgentsPath))) {
-    atomicWrite(resolvedAgentsPath, renderAgentsRulesMarkdown(next));
+  const hostCanonicalConfigPath = path.resolve(path.join(os.homedir(), '.agents', 'team-config.json'));
+  const isDefaultConfig = !process.env.NAGI_TEAM_CONFIG_PATH && path.resolve(configPath) === hostCanonicalConfigPath;
+  const resolvedAgentsPath = agentsMdPath || (isDefaultConfig ? DEFAULT_AGENTS_MD_PATH : null);
+  if (syncAgentsRules) {
+    syncMultiTargetRules(next, {
+      agentsMdPath: resolvedAgentsPath,
+      isDefaultConfig,
+      extraRuleTargets: arguments[1]?.extraRuleTargets,
+    });
   }
   return next;
 }
@@ -1545,7 +1705,10 @@ export function computeEfficiencyStats(config, ledger, traces = [], nowMs = Date
         })()
       : null;
 
+  const masterChannel = normalizeMasterChannel(config?.masterChannel);
   return {
+    masterChannel,
+    masterLabel: MASTER_CHANNEL_LABELS[masterChannel] || 'Antigravity',
     weeklyTotalCalls,
     weeklySuccessCalls,
     weeklyFreeCalls,
@@ -1790,6 +1953,40 @@ export function getBuiltInProfiles() {
     },
   ];
 
+  const codexMasterCfg = createDefaultConfig();
+  codexMasterCfg.activeProfileId = 'codex-master';
+  codexMasterCfg.enabled = true;
+  codexMasterCfg.autoDelegate = true;
+  codexMasterCfg.budgetMode = 'all';
+  codexMasterCfg.masterChannel = 'codex';
+  codexMasterCfg.roiThreshold = 'aggressive';
+  codexMasterCfg.selfBlock = true;
+  codexMasterCfg.tasks = codexMasterCfg.tasks.map((t) => {
+    const nonCodex = (t.chain || []).filter((r) => !r.startsWith('codex/'));
+    const flagshipCodex = (t.chain || []).filter((r) => r === 'codex/gpt-6.3-astra');
+    return {
+      ...t,
+      chain: [...nonCodex, ...(flagshipCodex.length ? flagshipCodex : ['codex/gpt-6.3-astra'])],
+    };
+  });
+
+  const dshMasterCfg = createDefaultConfig();
+  dshMasterCfg.activeProfileId = 'dsh-master';
+  dshMasterCfg.enabled = true;
+  dshMasterCfg.autoDelegate = true;
+  dshMasterCfg.budgetMode = 'all';
+  dshMasterCfg.masterChannel = 'dsh';
+  dshMasterCfg.roiThreshold = 'coarse';
+  dshMasterCfg.selfBlock = true;
+  dshMasterCfg.tasks = dshMasterCfg.tasks.map((t) => {
+    const nonDsh = (t.chain || []).filter((r) => !r.startsWith('our-free-model/') && !r.startsWith('minimax/'));
+    const dshTail = (t.chain || []).filter((r) => r.startsWith('our-free-model/') || r.startsWith('minimax/'));
+    return {
+      ...t,
+      chain: [...nonDsh, ...dshTail],
+    };
+  });
+
   return [
     {
       id: 'cat-rides-dragon',
@@ -1797,6 +1994,20 @@ export function getBuiltInProfiles() {
       description: '默认自动协同开启，全权由 Antigravity 派发全部 7 类任务给 Codex 巨龙（6.3-Astra / 6.2-Sol / Terra / Luna）',
       builtin: true,
       config: catDragonCfg,
+    },
+    {
+      id: 'codex-master',
+      name: 'Codex 主控（保 5h 窗口）',
+      description: 'Codex 作为主控极度激进外包，读文档/初稿全压给 CB 双号 + 免费池，同源降权并强制开启防递归隔离',
+      builtin: true,
+      config: codexMasterCfg,
+    },
+    {
+      id: 'dsh-master',
+      name: 'DSH 主控（反向粗粒度外包）',
+      description: '极端断粮/免费主控模式：禁用复杂细拆，整包甩给 CB 高档位或 Codex 余量处理',
+      builtin: true,
+      config: dshMasterCfg,
     },
     {
       id: 'free-daily',
@@ -1971,6 +2182,9 @@ export function validateAndNormalizeImportedConfig(raw) {
     autoDelegate: cfg.autoDelegate !== false,
     draining: false,
     budgetMode: validModes.has(cfg.budgetMode) ? cfg.budgetMode : 'all',
+    masterChannel: normalizeMasterChannel(cfg.masterChannel),
+    roiThreshold: normalizeRoiThreshold(cfg.roiThreshold),
+    selfBlock: cfg.selfBlock !== false,
     activeProfileId: cfg.activeProfileId || 'imported',
     quotaPolicy: normalizeQuotaPolicy(cfg.quotaPolicy),
     codexPolicy: { ...createDefaultCodexPolicy(), ...(cfg.codexPolicy || {}) },

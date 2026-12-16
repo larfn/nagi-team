@@ -140,9 +140,16 @@ export async function runCodexAttempt({
   const spawnArgs = isCmdShim ? ['/d', '/c', codexBin, ...args] : args;
 
   return await new Promise((resolve) => {
+    const alreadySub = process.env.NAGI_IS_SUBAGENT === '1';
+    const prevDepth = Math.max(0, Number.parseInt(process.env.NAGI_SUBAGENT_DEPTH || '0', 10) || 0);
+    const subagentDepth = alreadySub ? Math.max(1, prevDepth) : prevDepth + 1;
     const child = spawn(spawnCmd, spawnArgs, {
       cwd: cwd || process.cwd(),
-      env: { ...process.env },
+      env: {
+        ...process.env,
+        NAGI_IS_SUBAGENT: '1',
+        NAGI_SUBAGENT_DEPTH: String(subagentDepth),
+      },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });

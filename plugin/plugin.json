@@ -1,7 +1,7 @@
 {
   "name": "nagi-team",
   "displayName": "Nagi Team",
-  "version": "2.5.1",
+  "version": "2.6.0",
   "description": "Antigravity 主控的多 Agent 后台派单插件与原生控制面板（支持一键开关协作、子 Agent 启停、任务优先级拖拽配置、实时额度查看、超时熔断回退与弱验收交付）。",
   "author": {
     "name": "Nagi Studio (Local Antigravity Edition)",

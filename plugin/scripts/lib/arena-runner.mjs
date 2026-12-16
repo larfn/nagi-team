@@ -241,7 +241,7 @@ export async function runArenaCandidate({
   try {
     const execRes = await spawnAsync(process.execPath, args, {
       cwd: pluginRoot,
-      env: { ...process.env },
+      env: { ...process.env, NAGI_IS_SUBAGENT: '1' },
       timeoutMs: (safeTimeout + 15) * 1000,
     });
 
