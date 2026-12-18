@@ -396,6 +396,7 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, {
     let stderrSample = '';
     let inputTokens = 0;
     let outputTokens = 0;
+    let cachedInputTokens = 0;
     let streamActualCredits = null;
 
     function saveStatus(details = {}) {
@@ -417,7 +418,7 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, {
       if (reason === 'degenerate-output' || reason === 'timed-out') {
         saveStatus({
           errorCategory: reason, timeoutStage, hasFinalResult: false,
-          firstOutputMs: firstOutputMs ?? undefined, actualCredits: streamActualCredits, inputTokens, outputTokens,
+          firstOutputMs: firstOutputMs ?? undefined, actualCredits: streamActualCredits, inputTokens, outputTokens, cachedInputTokens,
         });
       }
     }
@@ -438,6 +439,20 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, {
     const idleMs = idleSeconds > 0 && idleSeconds < timeoutSeconds ? idleSeconds * 1000 : 0;
     const idleTimer = idleMs ? setTimeout(() => stop('timed-out', 'idle'), idleMs) : null;
 
+    let lastTelemetry = 0;
+    let pendingTelemetry = false;
+    function flushTelemetry(force = false) {
+      const now = Date.now();
+      if (!pendingTelemetry || !activeRun?.update || !activeRun.filePath || (!force && now - lastTelemetry < 1500) ||
+          !fs.existsSync(activeRun.filePath)) return;
+      pendingTelemetry = false;
+      lastTelemetry = now;
+      activeRun.update({
+        liveUsage: { inputTokens, outputTokens, cachedInputTokens },
+        liveCredits: streamActualCredits,
+      });
+    }
+
     function captureUsage(ev) {
       const turn = ev?._meta?.['codebuddy.ai/turnUsage']?.total;
       const session = ev?._meta?.['codebuddy.ai/sessionCost']?.total;
@@ -451,6 +466,10 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, {
       if (Number.isFinite(credits) && (final || credits >= (streamActualCredits ?? 0))) streamActualCredits = credits;
       if (Number.isFinite(input) && (final || input >= inputTokens)) inputTokens = input;
       if (Number.isFinite(output) && (final || output >= outputTokens)) outputTokens = output;
+      const cached = tokens?.cache_read_input_tokens ?? tokens?.cached_input_tokens ?? tokens?.cachedInputTokens;
+      if (Number.isFinite(cached) && (final || cached >= cachedInputTokens)) cachedInputTokens = cached;
+      if ([input, output, cached, credits].some(Number.isFinite)) pendingTelemetry = true;
+      flushTelemetry(ev?.type === 'result');
     }
 
     function handleStreamLine(line) {
@@ -620,6 +639,7 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, {
         });
         const succeeded = state === 'exited' && code === 0 && !isErrorResult && hasStdout &&
           (!useStreamJson || hasFinalResult) && !(accountSlot && isAccountLimit(errorCategory));
+        flushTelemetry(true);
         const record = {
           state,
           startedAt,
@@ -632,6 +652,7 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, {
           actualCredits: streamActualCredits,
           inputTokens,
           outputTokens,
+          cachedInputTokens,
           model: attemptModel,
           accountSlot,
           reportedModel,
@@ -835,6 +856,7 @@ function runSingleAttempt(attemptModel, attemptIndex, isSingle, {
         actualCredits: last.record.actualCredits,
         inputTokens: last.record.inputTokens,
         outputTokens: last.record.outputTokens,
+        cachedInputTokens: last.record.cachedInputTokens,
         state: last.record.state,
         ok: last.succeeded,
         errorCategory: last.record.errorCategory || null,

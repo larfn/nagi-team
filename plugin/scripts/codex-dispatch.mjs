@@ -109,6 +109,28 @@ export async function runCodexAttempt({
   const outMessagePath = path.join(outDir, `reply-${attemptIndex}.txt`);
 
   const args = buildCodexArgs({ model, reasoningEffort, sandbox, cwd, resume, outMessagePath, serviceTier });
+  let lastTelemetry = 0;
+  let turns = 0;
+  const usage = {};
+  let pendingTelemetry = false;
+  function flushTelemetry(ev) {
+    const completed = ev?.type === 'turn.completed';
+    if (completed) turns++;
+    for (const [key, value] of Object.entries(ev?.usage ?? {})) {
+      if (Number.isFinite(value) && value >= 0) {
+        usage[key] = value;
+        pendingTelemetry = true;
+      }
+    }
+    const now = Date.now();
+    if (!completed && (!pendingTelemetry || (ev && now - lastTelemetry < 1500))) return;
+    pendingTelemetry = false;
+    lastTelemetry = now;
+    activeRun?.update({ liveUsage: {
+      inputTokens: usage.input_tokens ?? 0, cachedInputTokens: usage.cached_input_tokens ?? 0,
+      outputTokens: usage.output_tokens ?? 0, turns,
+    } });
+  }
   const observed = {
     startedAt,
     channel: 'codex-cli',
@@ -331,9 +353,10 @@ export async function runCodexAttempt({
       if (!trimmed) return;
       try {
         const ev = JSON.parse(trimmed);
+        if (ev.type === 'turn.completed' || ev.usage) flushTelemetry(ev);
         // Even a failed turn can report output usage without a thread.started event.
         if (ev.usage?.output_tokens > 0 || (ev.type === 'turn.completed' && ev.usage)) {
-          observed.usage = ev.usage;
+          observed.usage = { ...ev.usage, ...usage };
         }
         if (ev.type === 'turn.failed' || ev.type === 'error') {
           catalogRejected ||= isCodexCatalogError(trimmed);
@@ -410,6 +433,7 @@ export async function runCodexAttempt({
         handleLine(carry);
         carry = '';
       }
+      flushTelemetry();
 
       let content = '';
       try {

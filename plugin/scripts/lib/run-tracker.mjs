@@ -112,6 +112,7 @@ export function createActiveRun(
     runId: requestedRunId, channel, route, model, taskLabel, phase = '启动中',
     childPid = null, childWrapperPid = process.pid, outDir = null,
     attemptIndex = 1, totalCandidates = 1, taskFingerprint, nodes = null,
+    contextBreakdown, liveUsage, liveCredits, relayCount, writeBlockedBy,
   },
   runtimeDir = DEFAULT_RUNTIME_DIR,
 ) {
@@ -145,8 +146,10 @@ export function createActiveRun(
     }
   };
 
+  const telemetry = { contextBreakdown, liveUsage, liveCredits, relayCount, writeBlockedBy };
   if (parentId) {
     updateRecord((parent) => ({
+      ...Object.fromEntries(Object.entries(telemetry).filter(([, v]) => v !== undefined)),
       channel, route, model, phase, childWrapperPid, activeChildPid: childPid,
       taskFingerprint: parent.taskFingerprint ?? taskFingerprint,
     }));
@@ -156,7 +159,7 @@ export function createActiveRun(
       atomicWriteJson(filePath, {
         runId, channel, route, model, taskLabel: taskLabel || '未命名任务', phase,
         wrapperPid: process.pid, childPid, outDir, attemptIndex, totalCandidates,
-        taskFingerprint, orchestrator,
+        taskFingerprint, orchestrator, ...telemetry,
         ...(Array.isArray(nodes) ? { nodes } : {}),
         startedAt: now, updatedAt: now,
       });
@@ -170,12 +173,19 @@ export function createActiveRun(
     cancelPath,
     update(patch = {}) {
       if (!parentId) {
-        updateRecord(() => patch);
+        updateRecord(current => {
+          if (!orchestrator || !patch.attemptIndex || !patch.route) return patch;
+          const relayChain = (current.relayChain || []).slice(0, patch.attemptIndex - 1);
+          relayChain.push(patch.route);
+          return { relayChain, relayCount: patch.attemptIndex - 1, liveUsage: null, liveCredits: null, ...patch };
+        });
         return;
       }
-      const { childPid: activeChildPid, route, model, channel, phase } = patch;
+      const { childPid: activeChildPid, route, model, channel, phase,
+        contextBreakdown, liveUsage, liveCredits, relayCount, writeBlockedBy } = patch;
       const childPatch = Object.fromEntries(
-        Object.entries({ activeChildPid, route, model, channel, phase }).filter(([, value]) => value !== undefined),
+        Object.entries({ activeChildPid, route, model, channel, phase,
+          contextBreakdown, liveUsage, liveCredits, relayCount, writeBlockedBy }).filter(([, value]) => value !== undefined),
       );
       updateRecord((parent) => parent.childWrapperPid === childWrapperPid ? childPatch : null);
     },

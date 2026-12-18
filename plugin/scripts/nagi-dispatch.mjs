@@ -123,6 +123,14 @@ function detectChannelForRoute(routeId) {
   return 'ofm';
 }
 
+export function ofmAttemptUsage(status) {
+  return {
+    inputTokens: status.usage?.inputTokens || 0,
+    cachedInputTokens: status.usage?.cachedInputTokens ?? 0,
+    outputTokens: status.usage?.outputTokens || 0,
+  };
+}
+
 async function defaultExecuteSingleRoute({
   routeId,
   provider,
@@ -215,6 +223,7 @@ async function defaultExecuteSingleRoute({
       content,
       touchedFiles: status.touchedFiles || [],
       inputTokens: status.realUsage?.inputTokens ?? status.usage?.input_tokens ?? 0,
+      cachedInputTokens: status.realUsage?.cachedInputTokens ?? status.usage?.cached_input_tokens ?? 0,
       outputTokens: status.realUsage?.outputTokens ?? status.usage?.output_tokens ?? 0,
       graceExtended: Boolean(status.graceExtended),
     };
@@ -266,6 +275,7 @@ async function defaultExecuteSingleRoute({
       content: clean.text,
       touchedFiles: status.touchedFiles || [],
       inputTokens: status.inputTokens ?? clean.usage?.inputTokens ?? 0,
+      cachedInputTokens: status.cachedInputTokens ?? 0,
       outputTokens: status.outputTokens ?? clean.usage?.outputTokens ?? 0,
       actualCredits: status.actualCredits ?? null,
       writeChangeStatus: status.writeChangeStatus || null,
@@ -306,8 +316,7 @@ async function defaultExecuteSingleRoute({
     firstOutputMs: status.firstTextMs ?? status.firstModelOutputMs ?? null,
     content,
     touchedFiles: [],
-    inputTokens: status.usage?.inputTokens || 0,
-    outputTokens: status.usage?.outputTokens || 0,
+    ...ofmAttemptUsage(status),
     graceExtended: Boolean(status.graceExtended),
   };
 }

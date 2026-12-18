@@ -453,6 +453,21 @@ function validateResultDir(outDir) {
   return fs.statSync(realTarget).isDirectory() ? realTarget : null;
 }
 
+function readCollabFile(dir, name) {
+  const file = path.join(dir, name);
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return '';
+  if (!stat.isFile() || stat.nlink > 1 || !isWithin(fs.realpathSync(file), dir)) throw new Error('无效的协作文件');
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(Math.min(stat.size, 2 * 1024 * 1024));
+    const count = fs.readSync(fd, buf, 0, buf.length, 0);
+    return buf.toString('utf8', 0, count);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function findResultDir(runId) {
   if (!/^[\w.-]+$/.test(runId) || /^\.+$/.test(runId)) throw new Error('无效的 runId');
   const runsRoot = path.join(DEFAULT_RUNTIME_DIR, 'runs');
@@ -493,7 +508,7 @@ function readResultFile(dir, name) {
 }
 
 const server = new Server(
-  { name: 'nagi-team-control-panel', version: '2.6.0' },
+  { name: 'nagi-team-control-panel', version: '2.6.1' },
   { capabilities: { resources: {}, tools: {} } },
 );
 
@@ -770,7 +785,7 @@ const ALL_SERVER_TOOLS = [
         properties: {
           op: {
             type: 'string',
-            enum: ['poll_runs', 'kill_run', 'kill_all_runs', 'safe_shutdown', 'resume_run'],
+            enum: ['get_dag_collab', 'poll_runs', 'kill_run', 'kill_all_runs', 'safe_shutdown', 'resume_run'],
           },
           payload: { type: 'object', description: '对应 op 的参数负载' },
           panelToken: { type: 'string', description: '由控制面板 UI 资源动态注入的会话授权令牌' },
@@ -836,6 +851,7 @@ const GATEWAY_TO_INTERNAL = {
     clear_sticky_avoidance: 'nagi_clear_sticky_avoidance',
   },
   nagi_runtime_ops: {
+    get_dag_collab: 'nagi_get_dag_collab',
     poll_runs: 'nagi_poll_runs',
     kill_run: 'nagi_kill_run',
     kill_all_runs: 'nagi_kill_all_runs',
@@ -1745,6 +1761,45 @@ async function executeToolRequest(rawName, rawArgs) {
         efficiency: state.efficiency,
         traces: state.traces.slice(0, limit),
       },
+    };
+  }
+
+  if (name === 'nagi_get_dag_collab') {
+    if (String(args.batchId || '').includes('..')) throw new Error('无效的 runId');
+    if (String(args.outDir || '').split(/[\\/]/).includes('..')) throw new Error('无效的批次目录');
+    const batchDir = (args.batchId && findResultDir(String(args.batchId))) ||
+      (args.outDir && validateResultDir(String(args.outDir)));
+    if (!batchDir) throw new Error('未找到对应的 DAG 批次目录');
+    const raw = readCollabFile(batchDir, 'batch-summary.json');
+    let summary = null;
+    try { summary = JSON.parse(raw); } catch { /* Missing or incomplete summary. */ }
+    const events = [];
+    for (const line of readCollabFile(batchDir, 'collab-events.jsonl').split(/\r?\n/, 4096)) {
+      if (!line || line.length > 65536) continue;
+      try {
+        const event = JSON.parse(line);
+        if (isPlainObject(event)) events.push(event);
+      } catch { /* Ignore incomplete rows during dispatch. */ }
+    }
+    const content = [{ type: 'text', text: `已加载 ${events.length} 条协作事件` }];
+    // The HTTP panel can only call gateways. Keep the ticket inside the same result tree.
+    if (args.includeTicket === true) {
+      let ticketDir = batchDir;
+      if (args.nodeId !== undefined) {
+        const id = String(args.nodeId);
+        if (!/^[A-Za-z0-9][\w.-]{0,47}$/.test(id) || id.includes('..') || id.endsWith('.')) {
+          throw new Error('无效的节点 ID');
+        }
+        ticketDir = validateResultDir(path.join(batchDir, 'nodes', id));
+      }
+      if (ticketDir && isWithin(ticketDir, batchDir)) {
+        const ticket = readCollabFile(ticketDir, 'ticket.md');
+        if (ticket) content.push({ type: 'text', text: ticket });
+      }
+    }
+    return {
+      content,
+      structuredContent: { batchDir, summary, events },
     };
   }
 

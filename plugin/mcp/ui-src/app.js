@@ -10,7 +10,8 @@ import {
 import {
   bindModelMatrix, closeModelPopover, positionModelPopover, renderModelMatrix, renderModelViewToggle,
 } from './components/model-matrix.js';
-import { liveDagNodes, parseDagTicket, renderDagHistory, renderDagMonitor, renderHeartbeat } from './components/dag-monitor.js';
+import { splitNetworkRuns, renderAgentNetwork, drawAgentNetworkEdges, bindAgentNetworkEvents, attemptProgress } from './components/agent-network.js';
+import { parseDagTicket, renderDagHistory, renderHeartbeat } from './components/dag-monitor.js';
 
 const COMPACT_BREAKPOINT = 640;
 
@@ -49,6 +50,7 @@ const state = {
   matrixModel: null,
   latestDag: null,
   dagHistory: null,
+  agentNetwork: { batchId: null, selectedId: null, runningOnly: false, locks: false, evidence: null },
   openTasks: null, // Set<string> initialized lazily per density mode
   openPolicySection: null,
   codexPolicyDraft: {},
@@ -84,7 +86,7 @@ const state = {
   drag: null,
 };
 
-const app = new App({ name: 'Nagi Team Control Panel', version: '2.6.0' }, {});
+const app = new App({ name: 'Nagi Team Control Panel', version: '2.6.1' }, {});
 let toastTimer = null;
 let lastCockpitSnapshot;
 
@@ -469,6 +471,7 @@ async function importConfigJson() {
 }
 
 async function killRun(runId) {
+  if (state.killingRunId === runId) return;
   state.killingRunId = runId;
   render();
   try {
@@ -478,7 +481,7 @@ async function killRun(runId) {
   } catch (err) {
     toast(`终止失败：${err.message || err}`);
   } finally {
-    state.killingRunId = null;
+    if (state.killingRunId === runId) state.killingRunId = null;
     render();
   }
 }
@@ -722,8 +725,12 @@ function renderActiveRunsBar() {
   state.latestDag = traces.find(t => t.channel === 'dag') || state.latestDag;
   const history = renderDagHistory(state.latestDag, state.dagHistory);
   if (runs.length === 0) return history;
-  const graphs = runs.filter(r => r.channel === 'dag').map(batch =>
-    renderDagMonitor({ ...batch, nodes: liveDagNodes(batch, runs, traces) })).join('');
+  const { dagBatches, standaloneRuns } = splitNetworkRuns(runs);
+  const graphs = renderAgentNetwork({
+    dagBatches, standaloneRuns, allRuns: runs, traces,
+    uiState: { ...state.agentNetwork, killingRunId: state.killingRunId },
+    masterChannel: state.data.config.masterChannel, compact: isCompactView(),
+  });
   const expanded = state.activeRunsExpanded !== false;
   return `
     <div class="active-runs-bar" id="activeRunsBar">
@@ -739,8 +746,8 @@ function renderActiveRunsBar() {
       </div>
       ${
         expanded
-          ? `${graphs}<div class="active-runs-list">
-              ${runs
+          ? `${graphs}<div class="active-runs-grid">
+              ${standaloneRuns
                 .map((r) => {
                   const sec = Math.max(0, Math.floor((Date.now() - Date.parse(r.startedAt || Date.now())) / 1000));
                   const shortModel = (r.model || r.route || '').replace(/^(?:our-free-model|codex|codebuddy)\//, '');
@@ -751,11 +758,11 @@ function renderActiveRunsBar() {
                         ${renderHeartbeat(r)}
                         <strong class="truncate">${esc(r.taskLabel || '子任务')}</strong>
                         <span class="pill muted truncate">${esc(shortModel)}</span>
-                        <span class="pill ${isGrace ? 'warn' : 'info'}">${esc(r.phase || '执行中')}${r.totalCandidates > 1 ? ` ${r.attemptIndex}/${r.totalCandidates}` : ''}</span>
+                        <span class="pill ${isGrace ? 'warn' : 'info'}">${esc(r.phase || '执行中')}${attemptProgress(r)}</span>
                         <span class="muted num" data-run-elapsed="${esc(r.runId)}">${sec}s</span>
                       </div>
                       <button class="btn xs danger" data-kill-run="${esc(r.runId)}" ${state.killingRunId === r.runId ? 'disabled' : ''} title="终止进程树 (exit 130)">
-                        ${state.killingRunId === r.runId ? '…' : '终止'}
+                        ${state.killingRunId === r.runId ? '终止中…' : '终止'}
                       </button>
                     </div>
                   `;
@@ -2177,6 +2184,10 @@ function render() {
   const profiles = state.data.profiles || [];
   const activeProfileId = config.activeProfileId || '';
   root.setAttribute('data-profile-theme', activeProfileId);
+  const offsets = ['.an-scroll', '.an-tabs', '.an-detail pre', '.active-runs-grid'].map(selector => {
+    const el = root.querySelector(selector);
+    return [selector, el?.scrollLeft || 0, el?.scrollTop || 0];
+  });
   const graphScroll = new Map([...root.querySelectorAll('.dag-scroll')].map(el =>
     [el.parentElement.dataset.dagId, [el.scrollLeft, el.scrollTop]]));
 
@@ -2307,6 +2318,37 @@ function render() {
   `;
 
   bindEvents();
+  const ui = state.agentNetwork;
+  function changeNetwork(patch) {
+    Object.assign(ui, patch);
+    render();
+  }
+  bindAgentNetworkEvents(root, {
+    onSelectNode: (id, batchId) => changeNetwork({
+      batchId, selectedId: ui.batchId === batchId && ui.selectedId === id ? null : id, evidence: null,
+    }),
+    onSwitchBatch: batchId => changeNetwork({ batchId, selectedId: null, evidence: null }),
+    onFilter: runningOnly => changeNetwork({ runningOnly }),
+    onToggleLocks: () => changeNetwork({ locks: !ui.locks }),
+    onKillRun: killRun,
+    async onLoadEvidence(runId, batchId) {
+      const evidence = { runId, text: '正在读取…' };
+      changeNetwork({ evidence });
+      const parts = [];
+      try {
+        const payload = { batchId: batchId || runId, includeTicket: true };
+        if (batchId) payload.nodeId = runId.slice(batchId.length + 1);
+        const result = await invokeServerTool('nagi_runtime_ops', { op: 'get_dag_collab', payload });
+        if (result.isError) throw new Error(result.content?.[0]?.text);
+        if (result.content?.[1]?.text) parts.push(result.content[1].text);
+        if (batchId) parts.push(JSON.stringify(result.structuredContent, null, 2));
+      } catch (err) { parts.push('读取工单或协作事件失败：' + err.message); }
+      evidence.text = parts.join('\n\n') || '暂无工单';
+      if (ui.evidence === evidence) render();
+    },
+  });
+  for (const [selector, x, y] of offsets) root.querySelector(selector)?.scrollTo(x, y);
+  requestAnimationFrame(() => drawAgentNetworkEdges(root));
   for (const el of root.querySelectorAll('.dag-scroll')) {
     const offset = graphScroll.get(el.parentElement.dataset.dagId);
     if (offset) el.scrollTo(...offset);

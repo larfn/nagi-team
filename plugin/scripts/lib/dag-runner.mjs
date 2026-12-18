@@ -19,6 +19,18 @@ import { collectAllQuotas } from './quota-probe.mjs';
 import { createActiveRun, deriveTaskLabel, killActiveRun, recordDispatchTrace } from './run-tracker.mjs';
 import { finalizeDrainIfIdle, runUnifiedDispatch } from '../nagi-dispatch.mjs';
 
+import { redactText } from './redactor.mjs';
+
+function appendCollabEvent(batchDir, event) {
+  try {
+    const file = path.join(batchDir, 'collab-events.jsonl');
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (stat && (!stat.isFile() || stat.nlink > 1)) return;
+    fs.appendFileSync(file,
+      JSON.stringify({ ts: new Date().toISOString(), ...event }) + '\n');
+  } catch { /* Optional telemetry. */ }
+}
+
 export const MAX_DAG_NODES = 16;
 export const DEFAULT_MAX_DAG_NODES = 16;
 export const MAX_DAG_CONCURRENCY = 5;
@@ -276,13 +288,14 @@ export function validateDagSpec(spec, { allowInternalPrivileges = false } = {}) 
 
 function fitWithinBudget(text, budget, fallbackNotice = '[上游预算已满，已截断]') {
   const s = String(text || '');
-  if (budget <= 0) return '';
-  if (s.length <= budget) return s;
+  if (budget <= 0) return { fitted: '', sourceChars: 0 };
+  if (s.length <= budget) return { fitted: s, sourceChars: s.length };
   const suffix = `\n... ${fallbackNotice}`;
   if (budget <= suffix.length + 12) {
-    return s.slice(0, budget);
+    return { fitted: s.slice(0, budget), sourceChars: budget };
   }
-  return `${s.slice(0, budget - suffix.length)}${suffix}`;
+  const sourceChars = budget - suffix.length;
+  return { fitted: s.slice(0, sourceChars) + suffix, sourceChars };
 }
 
 function buildUpstreamParts(depId, depResult) {
@@ -314,7 +327,7 @@ function buildUpstreamParts(depId, depResult) {
 export function buildNodePromptWithDeps(
   node,
   depResultsMap,
-  { maxUpstreamChars = 3000, maxTotalUpstreamChars = 12000 } = {},
+  { maxUpstreamChars = 3000, maxTotalUpstreamChars = 12000, onInject } = {},
 ) {
   if (!node.dependsOn || node.dependsOn.length === 0) {
     return {
@@ -360,9 +373,10 @@ export function buildNodePromptWithDeps(
     } else {
       rawChunk = `${parts.header}\n${parts.ticket}\n\n**提纯产出**:\n${parts.answer}`;
     }
-    const fitted = fitWithinBudget(rawChunk, budget, parts.notice);
+    const { fitted, sourceChars } = fitWithinBudget(rawChunk, budget, parts.notice);
     depRemaining.set(depId, Math.max(0, depLeft - fitted.length));
     remainingTotal = Math.max(0, remainingTotal - fitted.length);
+    onInject?.(depId, field || 'template', fitted, fitted !== rawChunk, rawChunk, sourceChars);
     resolvedSlots.push(fitted);
     return fitted;
   });
@@ -381,8 +395,9 @@ export function buildNodePromptWithDeps(
       if (budget <= 0) break;
       const parts = partsById.get(depId);
       const fullSection = `${parts.header}\n${parts.ticket}\n\n**提纯产出**:\n${parts.answer}`;
-      const fitted = fitWithinBudget(fullSection, budget, parts.notice);
+      const { fitted, sourceChars } = fitWithinBudget(fullSection, budget, parts.notice);
       if (fitted) {
+        onInject?.(depId, 'auto', fitted, fitted !== fullSection, fullSection, sourceChars);
         autoSections.push(fitted);
         depRemaining.set(depId, Math.max(0, depLeft - fitted.length));
         remainingTotal = Math.max(0, remainingTotal - sepCost - fitted.length);
@@ -684,6 +699,9 @@ export async function runDagDispatch(
   fs.mkdirSync(path.join(batchDir, 'nodes'), { recursive: true });
 
   const resultsById = new Map();
+  const blockedBy = new Map();
+  const injection = new Map();
+  const log = event => appendCollabEvent(batchDir, event);
   const remaining = new Set(plan.topoOrder);
   const runningNodes = new Map(); // id -> { node, childRunId }
   let failFastTriggered = false;
@@ -714,6 +732,19 @@ export async function runDagDispatch(
         dependsOn: node.dependsOn,
         status,
         hitRoute: finished?.hitRoute || null,
+        startedAt: runningNodes.get(id)?.startedAt || finished?.startedAt || null,
+        finishedAt: finished?.finishedAt || null,
+        writeBlockedBy: blockedBy.get(id) || null,
+        relayCount: finished?.relayChain?.length ? finished.relayChain.length - 1 : 0,
+        relayChain: finished?.relayChain || [],
+        touchedFiles: finished?.touchedFiles || [],
+        contextBreakdown: {
+          prompt: Math.round(node.prompt.length / 4),
+          inject: injection.get(id) || 0,
+          cache: finished?.realUsage?.cachedInputTokens || 0,
+          output: finished?.realUsage?.outputTokens || 0,
+          contextWindow: finished?.realUsage?.contextWindow ?? 128000,
+        },
         updatedAt: new Date().toISOString(),
       };
     });
@@ -775,6 +806,11 @@ export async function runDagDispatch(
   };
 
   const finishNode = (id, record) => {
+    record.startedAt = runningNodes.get(id)?.startedAt || null;
+    record.finishedAt = new Date().toISOString();
+    blockedBy.delete(id);
+    log({ type: 'finish', nodeId: id, status: record.status, hitRoute: record.hitRoute || null,
+      durationMs: record.durationMs, touchedFiles: record.touchedFiles });
     resultsById.set(id, record);
     remaining.delete(id);
     runningNodes.delete(id);
@@ -923,6 +959,14 @@ export async function runDagDispatch(
           let writeConflict = false;
           for (const { node: activeNode } of runningNodes.values()) {
             if (hasWriteScopeConflict(node, activeNode, plan.cwd)) {
+              if (blockedBy.get(id) !== activeNode.id) {
+                blockedBy.set(id, activeNode.id);
+                const conflictPaths = node.scope.length && activeNode.scope.length
+                  ? node.scope.filter(p => hasWriteScopeConflict({ ...node, scope: [p] }, activeNode, plan.cwd))
+                  : ['*'];
+                log({ type: 'write_wait', nodeId: id, blockedBy: activeNode.id, conflictPaths });
+                updatePhase();
+              }
               writeConflict = true;
               break;
             }
@@ -930,19 +974,40 @@ export async function runDagDispatch(
           if (writeConflict) continue;
 
           const childRunId = `${batchId}-${id}`;
-          runningNodes.set(id, { node, childRunId });
-          updatePhase();
+          blockedBy.delete(id);
+          runningNodes.set(id, { node, childRunId, startedAt: new Date().toISOString() });
 
           const {
             prompt: mergedPrompt,
             rawUserPrompt,
             injectedUpstreamContext,
             applyTemplateToExpanded,
-            injectedDeps,
+            injectedDeps, totalInjectedChars,
           } = buildNodePromptWithDeps(node, resultsById, {
             maxUpstreamChars: plan.maxUpstreamChars,
             maxTotalUpstreamChars: plan.maxTotalUpstreamChars,
+            onInject(from, injectMode, text, truncated, fullText, sourceChars) {
+              let preview = '';
+              try {
+                const safe = redactText(fullText, { redactPii: true }).text;
+                let limit = Math.min(sourceChars, 300);
+                // A shorter replacement can pull non-injected text into the preview.
+                if (truncated && safe !== fullText) {
+                  const prefix = redactText(fullText.slice(0, sourceChars), { redactPii: true }).text;
+                  let shared = 0;
+                  while (shared < limit && shared < prefix.length && safe[shared] === prefix[shared]) shared++;
+                  limit = shared;
+                }
+                preview = safe.slice(0, limit);
+              } catch { /* Keep the event without exposing the original text. */ }
+              log({ type: 'handoff', from, to: id, injectMode, chars: text.length, truncated, preview });
+            },
           });
+          const sliceTokEst = Math.round(totalInjectedChars / 4);
+          injection.set(id, sliceTokEst);
+          log({ type: 'dispatch', nodeId: id, mode: node.mode, scope: node.scope, dependsOn: node.dependsOn,
+            promptTokEst: Math.round(node.prompt.length / 4), sliceTokEst });
+          updatePhase();
           // Use real postExpandTransform isolation when running against runUnifiedDispatch;
           // custom test dispatchFn receives pre-substituted mergedPrompt directly.
           const isRealUnified = dispatchFn === runUnifiedDispatch;
@@ -1000,6 +1065,13 @@ export async function runDagDispatch(
                 res?.attempts?.slice(-1)?.[0]?.route ||
                 node.model ||
                 'auto';
+              const attempts = res?.attempts || [];
+              for (const [i, next] of attempts.slice(1).entries()) {
+                log({ type: 'relay', nodeId: id, fromRoute: attempts[i].route, toRoute: next.route,
+                  errorCategory: attempts[i].errorCategory || null });
+              }
+              const last = attempts.at(-1);
+              const usage = res?.realUsage || last?.realUsage || last;
               const content = String(res?.content || '');
               const redactedContent = String(res?.redactedContent ?? content);
               // P1-09: Align with ticket-engine.mjs `ticket.outputs.touchedFiles`
@@ -1030,6 +1102,11 @@ export async function runDagDispatch(
                 outDir: res?.outDir || nodeOutDir,
                 answerPath: res?.answerPath || null,
                 hitRoute,
+                relayChain: attempts.map(a => a.route),
+                realUsage: usage && {
+                  cachedInputTokens: usage.cachedInputTokens, outputTokens: usage.outputTokens,
+                  contextWindow: usage.contextWindow,
+                },
                 matchedTaskId: res?.matchedTaskId || node.taskType || null,
                 durationMs,
                 content,

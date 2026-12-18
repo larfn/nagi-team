@@ -178,22 +178,35 @@ export async function requestModel({
   let gatewayError;
   let errorMessage = '';
 
+  let streamChars = 0;
+  let lastTelemetry = 0;
+  function flushTelemetry(exact) {
+    const now = Date.now();
+    if (!exact && now - lastTelemetry < 1500) return;
+    lastTelemetry = now;
+    activeRun?.update({ liveUsage: observed.usage ?? { outputTokens: Math.round(streamChars / 4) } });
+  }
+
   function receive(frame) {
     if (frame.model) models.add(frame.model);
     if (frame.provider) providers.add(frame.provider);
     observed.responseId ??= frame.id;
     if (frame.usage && typeof frame.usage === 'object') {
       observed.usage = {
-        inputTokens: Number(frame.usage.prompt_tokens ?? frame.usage.input_tokens ?? 0),
-        outputTokens: Number(frame.usage.completion_tokens ?? frame.usage.output_tokens ?? 0),
+        inputTokens: Number(frame.usage.prompt_tokens ?? frame.usage.input_tokens ?? observed.usage?.inputTokens ?? 0),
+        cachedInputTokens: Number(frame.usage.prompt_tokens_details?.cached_tokens ?? frame.usage.cached_input_tokens ?? observed.usage?.cachedInputTokens ?? 0),
+        outputTokens: Number(frame.usage.completion_tokens ?? frame.usage.output_tokens ?? observed.usage?.outputTokens ?? 0),
       };
     }
+    if (frame.usage) flushTelemetry(true);
     if (frame.error) gatewayError = frame.error;
     for (const choice of frame.choices ?? []) {
       const delta = choice.delta ?? choice.message ?? {};
       if (choice.finish_reason) observed.finishReason = choice.finish_reason;
       const reasoning = delta.reasoning ?? delta.reasoning_content;
       if (!reasoning?.length && !delta.content?.length && !delta.tool_calls?.length) continue;
+      streamChars += (reasoning?.length || 0) + (delta.content?.length || 0);
+      if (!observed.usage) flushTelemetry(false);
       observed.firstModelOutputMs ??= elapsed();
       if (!switchedToIdle) {
         progressGuard.stop();
@@ -307,6 +320,7 @@ export async function requestModel({
     errorMessage = error.cause?.message ?? error.message ?? '';
   } finally {
     progressGuard.stop();
+    if (!observed.usage && streamChars) flushTelemetry(true);
     clearTimeout(total);
     if (cancelPoll) clearInterval(cancelPoll);
   }
@@ -692,6 +706,7 @@ async function main() {
           free: ch !== 'ofm-minimax',
           multiplier: 0,
           inputTokens: observed.usage?.inputTokens || 0,
+          cachedInputTokens: observed.usage?.cachedInputTokens ?? 0,
           outputTokens: observed.usage?.outputTokens || 0,
           inputChars: prompt.length,
           outputChars: (content || '').length,
@@ -756,6 +771,7 @@ async function main() {
       index: idx + 1,
       route: a.route,
       model: stripOfmPrefix(a.route),
+      cachedInputTokens: a.usage?.cachedInputTokens ?? 0,
       state: a.state,
       ok: a.state === 'completed',
       errorCategory: a.errorCategory || null,
