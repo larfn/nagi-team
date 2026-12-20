@@ -1701,6 +1701,8 @@ pre.md-preview {
 .cockpit-waterlines .kv-grid { margin-top: auto; }
 .cockpit-ofm .meter-fill:not(.warn) { background: var(--ok); }
 .cockpit-codex .meter-fill:not(.warn, .danger) { background: #ac87fa; }
+.card.cockpit-ag .card-title .muted { color: var(--accent); }
+.cockpit-ag .meter-fill:not(.warn, .danger) { background: var(--accent); }
 .free-api-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 265px), 1fr)); gap: 6px 16px; }
 .free-api-item { display: flex; align-items: center; gap: 6px; padding-top: 6px; border-top: 1px solid var(--border-1); }
 .free-api-item > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }

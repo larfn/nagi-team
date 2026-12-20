@@ -511,7 +511,7 @@ function readResultFile(dir, name) {
 }
 
 const server = new Server(
-  { name: 'nagi-team-control-panel', version: '2.6.2' },
+  { name: 'nagi-team-control-panel', version: '2.6.3' },
   { capabilities: { resources: {}, tools: {} } },
 );
 

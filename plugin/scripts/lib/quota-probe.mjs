@@ -89,6 +89,71 @@ export function describeCodexQuota(latest, health, isLive = true, limitError = l
   };
 }
 
+export function probeAntigravityQuota({
+  config,
+  health,
+  ledger,
+  runtimeDir = DEFAULT_RUNTIME_DIR,
+  agDir = process.env.NAGI_AG_DIR || path.join(HOME, '.gemini', 'antigravity'),
+} = {}) {
+  health ??= loadHealth(path.join(runtimeDir, 'health-state.json'));
+  ledger ??= loadUsageLedger(runtimeDir === DEFAULT_RUNTIME_DIR ? DEFAULT_USAGE_LEDGER_PATH : path.join(runtimeDir, 'usage-ledger.json'));
+  // Only inspect installation metadata. Never open AG state or enumerate sessions.
+  let installed = false;
+  try {
+    installed = fs.existsSync(path.join(agDir, 'antigravity_state.pbtxt')) ||
+      fs.statSync(agDir, { throwIfNoEntry: false })?.isDirectory() === true;
+  } catch { /* Treat inaccessible directories as offline. */ }
+
+  const now = Date.now();
+  const today = new Date(now).toISOString().slice(0, 10);
+  const activeCooldownCount = Object.keys(health?.routes || {}).filter(route =>
+    route.startsWith('antigravity/') && getRouteCooldown(health, route, now).coolingDown).length;
+  const [status, statusLabel] = !installed ? ['offline', '未检测到本机 AG']
+    : activeCooldownCount ? ['cooling-down', '冷却中'] : ['ready', '本机就绪'];
+
+  const count = value => {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const safeAdd = (a, b) => {
+    const sum = a + b;
+    return Number.isFinite(sum) ? sum : Number.MAX_SAFE_INTEGER;
+  };
+  const tokens = row => safeAdd(count(row?.inputTokens), count(row?.outputTokens)) || count(row?.totalTokens);
+  const channel = ledger?.channels?.antigravity || {};
+  const recent = Array.isArray(ledger?.recent) ? ledger.recent : [];
+  const rows = recent.filter(row => row?.channel === 'antigravity');
+  const todayRows = rows.filter(row => String(row.at).slice(0, 10) === today);
+  const rowsTotalTokens = rows.reduce((sum, row) => safeAdd(sum, tokens(row)), 0);
+  const todayRowTokens = todayRows.reduce((sum, row) => safeAdd(sum, tokens(row)), 0);
+  // Aggregates include the bounded recent list. Never add the two together.
+  const current = channel.todayDate === today;
+  const todayCalls = Math.max(todayRows.length, current ? count(channel.today) : 0);
+  const totalCalls = Math.max(todayCalls, rows.length, count(channel.calls));
+  const hasDailyTotal = current && Number.isFinite(channel.todayTokens) && channel.todayTokens >= 0;
+  const dailyConflict = hasDailyTotal && todayRowTokens > channel.todayTokens;
+  const totalTokens = Math.max(tokens(channel), hasDailyTotal ? channel.todayTokens : 0, rowsTotalTokens);
+  const todayTokens = hasDailyTotal
+    ? Math.max(channel.todayTokens, todayRowTokens)
+    : todayCalls > 0 && todayCalls === totalCalls ? totalTokens : todayRowTokens;
+  const todayTokensPartial = dailyConflict || (!hasDailyTotal && todayCalls < totalCalls && todayRows.length < todayCalls);
+  const remainingPercent = [
+    ledger?.agCalibration?.remainingPercent, config?.channels?.antigravity?.remainingPercent,
+    config?.quotaPolicy?.agRemainingPct,
+  ].find(value => Number.isFinite(value) && value >= 0 && value <= 100) ?? null;
+
+  return {
+    channel: 'antigravity', installed, status, statusLabel, activeCooldownCount,
+    todayCalls, totalCalls, todayTokens, totalTokens, todayTokensPartial,
+    todaySavedAgTokens: count(ledger?.dailySavedAgTokens?.[today] ?? ledger?.todaySavedAgTokens),
+    todaySavedAgTurns: count(ledger?.dailySavedAgTurns?.[today] ?? ledger?.todaySavedAgTurns),
+    remainingPercent,
+    note: '本机 Antigravity 安装状态 + Nagi 账本统计' +
+      (todayTokensPartial ? '（今日 Token 仅含近期明细）' : ''),
+  };
+}
+
 export function probeCodeBuddyQuota({ health, ledger, slotId, runtimeDir = DEFAULT_RUNTIME_DIR } = {}) {
   health ??= loadHealth(path.join(runtimeDir, 'health-state.json'));
   ledger ??= loadUsageLedger(runtimeDir === DEFAULT_RUNTIME_DIR ? DEFAULT_USAGE_LEDGER_PATH : path.join(runtimeDir, 'usage-ledger.json'));
@@ -275,6 +340,7 @@ export async function collectAllQuotas({
   configPath = DEFAULT_CONFIG_PATH,
   config = fs.existsSync(configPath) ? loadConfig(configPath) : undefined,
   env = process.env,
+  agDir = env?.NAGI_AG_DIR,
   runtimeDir = DEFAULT_RUNTIME_DIR,
   healthPath = runtimeDir === DEFAULT_RUNTIME_DIR ? DEFAULT_HEALTH_PATH : path.join(runtimeDir, 'health-state.json'),
   ledgerPath = runtimeDir === DEFAULT_RUNTIME_DIR ? DEFAULT_USAGE_LEDGER_PATH : path.join(runtimeDir, 'usage-ledger.json'),
@@ -294,6 +360,7 @@ export async function collectAllQuotas({
     activeProbe,
     codex,
     codebuddy,
+    antigravity: probeAntigravityQuota({ config, health, ledger, runtimeDir, agDir }),
     freeApi: {
       configuredCount: providers.filter(p => p.configured).length,
       enabledCount: providers.filter(p => p.enabled).length,

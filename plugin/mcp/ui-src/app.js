@@ -3,7 +3,7 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
-import { esc, fmtNum, fmtSec, formatChannelWasteLine, renderHeaderCockpit } from './components/header-cockpit.js';
+import { cockpitMasterLabel, esc, fmtNum, fmtSec, formatChannelWasteLine, renderHeaderCockpit } from './components/header-cockpit.js';
 import {
   checkModelActive, cooldownTitle, evaluateRoutePipeline, fmtCooldownMmSs, renderRoutePipeline, routeCooldown,
 } from './components/route-pipeline.js';
@@ -94,9 +94,10 @@ const state = {
   drag: null,
 };
 
-const app = new App({ name: 'Nagi Team Control Panel', version: '2.6.2' }, {});
+const app = new App({ name: 'Nagi Team Control Panel', version: '2.6.3' }, {});
 let toastTimer = null;
 let lastCockpitSnapshot;
+let syncCodexPolling;
 
 function isCompactView() {
   if (state.densityOverride === 'compact') return true;
@@ -895,6 +896,7 @@ function renderProfileDrawer() {
 }
 
 function renderTraceItems(traces, { compact = false, limit = 10 } = {}) {
+  const masterLabel = cockpitMasterLabel(state.data);
   if (!traces || traces.length === 0) {
     return '<div class="muted">暂无派单记录</div>';
   }
@@ -975,9 +977,9 @@ function renderTraceItems(traces, { compact = false, limit = 10 } = {}) {
           const cachedInputTokens = t.savings?.cachedInputTokens;
           const cacheNote = cachedInputTokens > 0 ? ` · 含缓存 ${fmtNum(cachedInputTokens)} tok，已按 10% 折算去水分` : '';
           const waste = t.savings?.wastedChannelSummary || (t.savings?.wastedByChannel &&
-            formatChannelWasteLine(t.savings.wastedByChannel, t.savings.agOrchestrationLossTokens, t.savings.wastedCalls));
+            formatChannelWasteLine(t.savings.wastedByChannel, t.savings.agOrchestrationLossTokens, t.savings.wastedCalls, masterLabel));
           const tags = [
-            netSaved > 0 ? `<span class="pill ok num" title="子代理费用 ${esc(t.savings.subagentCostLabel || '')}${cacheNote}">净省AG ${fmtNum(netSaved)}</span>` : '',
+            netSaved > 0 ? `<span class="pill ok num" title="子代理费用 ${esc(t.savings.subagentCostLabel || '')}${cacheNote}">净省${esc(masterLabel)} ${fmtNum(netSaved)}</span>` : '',
             !t.ok && waste ? `<span class="pill warn num">损耗 ${esc(waste)}</span>` : '',
             t.graceExtended ? '<span class="pill info">软超时续期</span>' : '',
             t.redactedCount > 0 ? `<span class="pill ok">脱敏 ${t.redactedCount}</span>` : '',
@@ -1099,11 +1101,12 @@ function renderScanWizard() {
 function renderQuotasTab() {
   const { quotas, config, quotaState: qState, traces = [] } = state.data;
   // The HUD calls this timestamp codexLiveUpdatedAt. The panel receives lastSnapshotAt.
-  const codexLiveUpdatedAt = state.data.codexLiveUpdatedAt ?? quotas.codex.codexLiveUpdatedAt ?? quotas.codex.lastSnapshotAt;
+  const codexLiveUpdatedAt = state.data.codexLiveUpdatedAt ?? quotas.codex?.codexLiveUpdatedAt ?? quotas.codex?.lastSnapshotAt;
   const pulse = Boolean(codexLiveUpdatedAt && lastCockpitSnapshot !== undefined && lastCockpitSnapshot !== codexLiveUpdatedAt);
   lastCockpitSnapshot = codexLiveUpdatedAt;
   const compact = isCompactView();
-  const cockpit = renderHeaderCockpit(state.data, { compact, pulse, todayLabel: COPY.todayLabel });
+  const todayLabel = String(config.masterChannel || 'antigravity').trim().toLowerCase() === 'antigravity' ? COPY.todayLabel : undefined;
+  const cockpit = renderHeaderCockpit(state.data, { compact, pulse, todayLabel });
 
   if (compact) {
     return `
@@ -2198,6 +2201,7 @@ function renderCodexPolicy(expanded) {
 /* ==================== Root Render ==================== */
 
 function render() {
+  syncCodexPolling?.();
   const root = document.getElementById('app');
   if (!state.data) {
     root.innerHTML = '<div class="shell"><div class="card muted">正在加载…</div></div>';
@@ -3348,12 +3352,19 @@ async function boot() {
 
   // Only check the small live snapshot between normal run polls.
   let checkingCodex = false;
+  let panelDisposed = false;
+  let codexPollGen = 0;
   const editingBalance = () => document.querySelector('#cbCalibrationForm:not([hidden]), #cbAccountForm:not([hidden]), #cbCheckinPanel:not([hidden])');
-  const canRefreshQuota = () => state.tab === 'quotas' && !document.hidden && !inFlightMutations && !state.busy &&
+  let codexQuotaTimer = null;
+  const hasCodexCard = () => !panelDisposed && state.tab === 'quotas' &&
+    String(state.data?.config?.masterChannel || 'antigravity').trim().toLowerCase() !== 'codex' &&
+    Boolean(state.data?.quotas?.codex);
+  const canRefreshQuota = () => hasCodexCard() && !document.hidden && !inFlightMutations && !state.busy &&
     !editingBalance() && !document.activeElement?.matches('input,select,textarea');
-  const codexQuotaTimer = setInterval(async () => {
+  const pollCodex = async () => {
     const cx = state.data?.quotas?.codex;
-    if (!cx || checkingCodex || activeBridgeMode === 'disconnected' || !canRefreshQuota()) return;
+    if (!cx?.primaryWindow || !cx.secondaryWindow || checkingCodex || activeBridgeMode === 'disconnected' || !canRefreshQuota()) return;
+    const myGen = codexPollGen;
     checkingCodex = true;
     try {
       const res = await invokeServerTool('nagi_runtime_ops', {
@@ -3365,7 +3376,7 @@ async function boot() {
         },
       });
       const update = res?.structuredContent;
-      if (update?.codex && state.data.quotas.codex === cx && canRefreshQuota()) {
+      if (!panelDisposed && myGen === codexPollGen && update?.codex && state.data?.quotas?.codex === cx && canRefreshQuota()) {
         state.data.quotas.codex = update.codex;
         state.data.quotaState = update.quotaState;
         render();
@@ -3375,7 +3386,16 @@ async function boot() {
     } finally {
       checkingCodex = false;
     }
-  }, 450);
+  };
+  syncCodexPolling = () => {
+    if (hasCodexCard()) {
+      codexQuotaTimer ??= setInterval(pollCodex, 450);
+    } else if (codexQuotaTimer != null) {
+      codexPollGen += 1;
+      clearInterval(codexQuotaTimer);
+      codexQuotaTimer = null;
+    }
+  };
 
   // Live 1s ticker: fast 3s polling while active/draining, lightweight 15s discovery polling when idle & visible
   let pollTicks = 0;
@@ -3500,7 +3520,11 @@ async function boot() {
   };
 
   const disposeLifecycle = () => {
+    panelDisposed = true;
+    codexPollGen += 1;
+    syncCodexPolling = null;
     clearInterval(codexQuotaTimer);
+    codexQuotaTimer = null;
     clearInterval(mainPollTimer);
     if (initFallbackTimer) clearTimeout(initFallbackTimer);
     if (heightRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(heightRaf);

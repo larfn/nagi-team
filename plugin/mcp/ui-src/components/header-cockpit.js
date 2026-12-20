@@ -33,7 +33,16 @@ function fmtReset(iso, hint) {
   return `${days}天${hrs % 24}h`;
 }
 
-export function formatChannelWasteLine(byChannel, agLossTokens, fallbackCalls) {
+export function cockpitMasterLabel({ config, efficiency } = {}) {
+  const master = String(config?.masterChannel || 'antigravity').trim().toLowerCase();
+  const effMaster = String(efficiency?.masterChannel || '').trim().toLowerCase();
+  const alignedLabel = !effMaster || effMaster === master ? efficiency?.masterLabel : null;
+  if (master === 'codex') return alignedLabel || 'Codex';
+  if (master === 'dsh') return alignedLabel?.split(' / ')[0] || 'DSH';
+  return 'AG';
+}
+
+export function formatChannelWasteLine(byChannel, agLossTokens, fallbackCalls, masterLabel = 'AG') {
   const { codex, codebuddy, free, account } = byChannel ?? {};
   const parts = [];
   if (codex && (codex.calls > 0 || codex.quotaDeltaPct > 0)) {
@@ -46,7 +55,7 @@ export function formatChannelWasteLine(byChannel, agLossTokens, fallbackCalls) {
   if (free?.calls > 0) parts.push(`免费池 ${free.calls}次(仅耗时)`);
   if (account?.calls > 0) parts.push(`MiniMax账号 ${account.calls}次`);
   if (parts.length === 0) parts.push(fallbackCalls > 0 ? `失败 ${fallbackCalls}次` : '子代理零损耗');
-  if (agLossTokens > 0) parts.push(`AG编排 -${fmtNum(agLossTokens)} tok`);
+  if (agLossTokens > 0) parts.push(`${masterLabel}编排 -${fmtNum(agLossTokens)} tok`);
   return parts.join(' · ');
 }
 
@@ -93,14 +102,14 @@ function collectSavings(data, now) {
   return periods;
 }
 
-function renderNetRoi(eff, savings) {
+function renderNetRoi(eff, savings, masterLabel) {
   return ['today', 'weekly'].map(key => {
     const period = key === 'today' ? '今日' : '近 7 日';
     const net = key === 'today' ? eff.signedNetSavedAgTokens ?? eff.netSavedAgTokens
       : eff.weeklySignedNetSavedAgTokens ?? eff.weeklyNetSavedAgTokens;
     const loss = eff[key + 'AgLossTokens'] || 0;
     const yieldPct = key === 'today' ? eff.effectiveYieldPct : eff.weeklyEffectiveYieldPct;
-    const waste = formatChannelWasteLine(eff[key + 'WastedByChannel'], loss, eff[key + 'WastedCalls']);
+    const waste = formatChannelWasteLine(eff[key + 'WastedByChannel'], loss, eff[key + 'WastedCalls'], masterLabel);
     const parts = savings[key];
     const known = Object.values(parts).reduce((sum, p) => sum + p.saved, 0);
     const total = Math.max(known, eff[key + 'SavedAgTokens'] ?? (net ?? 0) + loss);
@@ -109,14 +118,14 @@ function renderNetRoi(eff, savings) {
     const signed = net ?? total - loss;
     const groups = channels.filter(([id]) => id !== 'other' || parts.other.saved);
     const title = [
-      `${period}成功派单合计 ${total} tok，扣除 AG 编排损耗 ${loss} tok，净省 ${signed} tok`,
+      `${period}成功派单合计 ${total} tok，扣除 ${masterLabel} 编排损耗 ${loss} tok，净省 ${signed} tok`,
       ...groups.map(([id, , label]) => `${label} ${parts[id].saved} tok · 明细含缓存 ${parts[id].cached} tok`),
       '缓存输入按 10% 折算去水分，已记录的省量不重复折算',
     ].join('\n');
     return `
       <div class="kpi-tile roi-tile">
         <div class="meter-head">
-          <span>${period}净省 AG · 有效产出率</span>
+          <span>${period}净省 ${esc(masterLabel)} · 有效产出率</span>
           <strong class="num ${signed < 0 ? 'roi-loss' : ''}">${signed < 0 ? '-' : ''}${fmtNum(Math.abs(signed))} tok · ${fmtNum(yieldPct)}%</strong>
         </div>
         <div class="roi-energy" role="img" title="${esc(title)}" aria-label="${esc(title)}">
@@ -161,6 +170,40 @@ function renderCodex(cx, enabled, compact, pulse) {
         <div class="kv-grid">
           <div><div class="kv-label">额外 Credits</div><div class="kv-val num">${esc(cx.credits?.balance ?? '0')}</div></div>
           <div><div class="kv-label">最近 Token</div><div class="kv-val num">${fmtNum(cx.latestSessionTokens)}</div></div>
+        </div>
+      `}
+    </section>`;
+}
+
+function renderAntigravity(ag, masterChannel, compact, enabled = true) {
+  const [tone, statusLabel] = !enabled ? ['muted', '已关闭']
+    : ag.status === 'ready' ? ['ok', ag.statusLabel || '本机就绪']
+    : ag.status === 'cooling-down' ? ['warn', ag.statusLabel || '冷却中']
+    : ag.status === 'offline' ? ['danger', ag.statusLabel || '未检测到本机 AG']
+    : ['muted', ag.statusLabel || '待探测'];
+  const rem = ag.remainingPercent;
+  const calibrated = Number.isFinite(rem) && rem >= 0 && rem <= 100;
+  const master = masterChannel === 'codex' ? 'Codex' : 'DSH';
+  return `
+    <section class="card cockpit-ag" title="${esc(ag.note)}">
+      <div class="card-head">
+        <h3 class="card-title">Antigravity <span class="muted">(AG 额度)</span></h3>
+        <span class="pill ${tone}">${esc(statusLabel)}</span>
+      </div>
+      <div class="meter-row">
+        <div class="meter-head"><span>剩余额度</span><strong class="num">${calibrated ? esc(rem) + '%' : '未校准'}</strong></div>
+        ${calibrated ? meter('ag-balance', rem, rem <= 5 ? 'danger' : rem <= 25 ? 'warn' : '') : ''}
+      </div>
+      <div class="meter-head num">
+        ${ag.totalCalls || ag.totalTokens
+          ? `<span>今日 AG ${esc(ag.todayCalls ?? 0)} 次</span><span>${ag.todayTokensPartial ? '≥ ' : ''}${fmtNum(ag.todayTokens)} tok</span>`
+          : `<span>今日 ${master} 分流</span><span>${esc(ag.todaySavedAgTurns ?? 0)} 轮 · ${fmtNum(ag.todaySavedAgTokens)} tok</span>`}
+      </div>
+      ${compact ? '' : `
+        <div class="kv-grid">
+          <div><div class="kv-label">AG 累计调用</div><div class="kv-val num">${esc(ag.totalCalls ?? 0)}</div></div>
+          <div><div class="kv-label">AG 累计 Token</div><div class="kv-val num">${fmtNum(ag.totalTokens)}</div></div>
+          <div><div class="kv-label">冷却路线</div><div class="kv-val num">${esc(ag.activeCooldownCount ?? 0)}</div></div>
         </div>
       `}
     </section>`;
@@ -287,7 +330,7 @@ function renderOfm(ofm, compact) {
       </div>
       ${offline && direct ? `<div class="muted">${esc(ofm.gatewayPort ?? 8326)} 网关离线 · ${esc(ofm.availableKiloCount ?? 0)} 条 Kilo 可用</div>` : ''}
       <div class="meter-row">
-        <div class="meter-head"><span>${tone === 'muted' ? '白名单快照' : '白名单可用'}</span><strong class="num">${ready}/${esc(total)}</strong></div>
+        <div class="meter-head"><span>${tone === 'muted' ? '白名单快照' : '白名单可用'}</span><strong class="num">${esc(ready)}/${esc(total)}</strong></div>
         ${meter('ofm-ready', pct, pct < 60 ? 'warn' : '')}
       </div>
       ${compact ? '' : `
@@ -302,9 +345,13 @@ function renderOfm(ofm, compact) {
 }
 
 export function renderHeaderCockpit(data, {
-  compact = false, pulse = false, now = Date.now(), todayLabel = '今日净省 AG 等效（估算）',
+  compact = false, pulse = false, now = Date.now(), todayLabel,
 } = {}) {
   const { quotas = {}, config = {} } = data;
+  const masterChannel = String(config.masterChannel || 'antigravity').trim().toLowerCase();
+  const masterLabel = cockpitMasterLabel(data);
+  todayLabel ??= `今日净省 ${masterLabel} 等效（估算）`;
+  const lastLabel = `上次子代理消耗 / 净省${masterLabel}`;
   const eff = {
     weeklyTotalCalls: 0, weeklyFreeCalls: 0, freeSharePct: 0, estimatedCreditsSaved: 0,
     ...data.efficiency,
@@ -315,16 +362,21 @@ export function renderHeaderCockpit(data, {
   const latestRunCacheTitle = latestRun?.cachedInputTokens > 0
     ? ` title="含缓存 ${fmtNum(latestRun.cachedInputTokens)} tok，已按 10% 折算去水分"`
     : '';
-  const roi = renderNetRoi(eff, collectSavings(data, now));
+  const roi = renderNetRoi(eff, collectSavings(data, now), masterLabel);
+  const agCard = () => renderAntigravity({
+    ...quotas.antigravity,
+    todaySavedAgTokens: eff.todaySavedAgTokens ?? quotas.antigravity?.todaySavedAgTokens,
+    todaySavedAgTurns: eff.todaySavedAgTurns ?? quotas.antigravity?.todaySavedAgTurns,
+  }, masterChannel, compact, config.channels?.antigravity?.enabled !== false);
   const stats = compact ? `
       <div class="kpi-mini-strip" id="efficiencyKpiCard">
         <div class="kpi-mini-item">
           <span class="kpi-label">${esc(todayLabel)}</span>
-          <strong class="num" style="color:var(--ok)">${fmtNum(todayNetSaved)} tok · ~${eff.todaySavedAgTurns || 0}轮</strong>
+          <strong class="num" style="color:var(--ok)">${fmtNum(todayNetSaved)} tok · ~${esc(eff.todaySavedAgTurns || 0)}轮</strong>
         </div>
         <div class="kpi-mini-item">
-          <span class="kpi-label">${latestRun ? '上次子代理消耗 / 净省AG' : '7日免费分流'}</span>
-          <strong class="num truncate"${latestRunCacheTitle}>${latestRun ? `${esc(latestRun.subagentCostLabel)} / ${fmtNum(latestRunNetSaved)}` : `${eff.weeklyFreeCalls}/${eff.weeklyTotalCalls} (${eff.freeSharePct}%)`}</strong>
+          <span class="kpi-label">${latestRun ? esc(lastLabel) : '7日免费分流'}</span>
+          <strong class="num truncate"${latestRunCacheTitle}>${latestRun ? `${esc(latestRun.subagentCostLabel)} / ${fmtNum(latestRunNetSaved)}` : `${esc(eff.weeklyFreeCalls)}/${esc(eff.weeklyTotalCalls)} (${esc(eff.freeSharePct)}%)`}</strong>
         </div>
         ${roi}
       </div>
@@ -332,22 +384,22 @@ export function renderHeaderCockpit(data, {
     <div class="kpi-card" id="efficiencyKpiCard">
       <div class="card-head" style="margin-bottom:8px">
         <h3 class="card-title">本周省钱 & 提速战报</h3>
-        <span class="muted num">近 7 天 · 免费占比 ${eff.freeSharePct}%</span>
+        <span class="muted num">近 7 天 · 免费占比 ${esc(eff.freeSharePct)}%</span>
       </div>
       <div class="kpi-grid">
         <div class="kpi-tile">
           <div class="kpi-label">免费档分流 (7日)</div>
-          <div class="kpi-value ok num">${eff.weeklyFreeCalls} <span class="muted">/ ${eff.weeklyTotalCalls}</span></div>
+          <div class="kpi-value ok num">${esc(eff.weeklyFreeCalls)} <span class="muted">/ ${esc(eff.weeklyTotalCalls)}</span></div>
         </div>
         <div class="kpi-tile">
           <div class="kpi-label">${esc(todayLabel)}</div>
           <div class="kpi-value ok num">${fmtNum(todayNetSaved)} <span class="muted">tok</span></div>
-          <div class="kpi-sub num">~${eff.todaySavedAgTurns || 0} 轮 · 免费分流替CB省 ~${eff.estimatedCreditsSaved} 积分</div>
+          <div class="kpi-sub num">~${esc(eff.todaySavedAgTurns || 0)} 轮 · 免费分流替CB省 ~${esc(eff.estimatedCreditsSaved)} 积分</div>
         </div>
         <div class="kpi-tile">
-          <div class="kpi-label">上次子代理消耗 / 净省AG</div>
+          <div class="kpi-label">${esc(lastLabel)}</div>
           <div class="kpi-value info num" style="font-size:13.5px">${latestRun ? esc(latestRun.subagentCostLabel) : '-'}</div>
-          <div class="kpi-sub num"${latestRunCacheTitle}>${latestRun ? `净省 AG ${fmtNum(latestRunNetSaved)} tok (~${latestRun.savedAgTurns}轮)` : '待产生派单'}</div>
+          <div class="kpi-sub num"${latestRunCacheTitle}>${latestRun ? `净省 ${esc(masterLabel)} ${fmtNum(latestRunNetSaved)} tok (~${esc(latestRun.savedAgTurns ?? 0)}轮)` : '待产生派单'}</div>
         </div>
         <div class="kpi-tile">
           <div class="kpi-label">首字 / 均耗时</div>
@@ -362,9 +414,9 @@ export function renderHeaderCockpit(data, {
     <div class="header-cockpit">
       ${stats}
       <div class="grid-3 cockpit-waterlines">
-        ${renderCodex(quotas.codex || {}, config.channels?.codex?.enabled !== false, compact, pulse)}
+        ${masterChannel === 'codex' ? agCard() : renderCodex(quotas.codex || {}, config.channels?.codex?.enabled !== false, compact, pulse)}
         ${renderCodeBuddy(quotas.codebuddy || {}, config.channels?.codebuddy?.enabled !== false, compact, data.lastCbAccountOp)}
-        ${renderOfm(quotas.ofm || {}, compact)}
+        ${masterChannel === 'dsh' ? agCard() : renderOfm(quotas.ofm || {}, compact)}
       </div>
     </div>`;
 }
