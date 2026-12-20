@@ -12,6 +12,14 @@ import {
 } from './components/model-matrix.js';
 import { splitNetworkRuns, renderAgentNetwork, drawAgentNetworkEdges, bindAgentNetworkEvents, attemptProgress } from './components/agent-network.js';
 import { parseDagTicket, renderDagHistory, renderHeartbeat } from './components/dag-monitor.js';
+import {
+  connectHostBridge,
+  detectHttpFallback,
+  extractInitialOpenAiState,
+  hasOpenAiBridge,
+  isDashboardSnapshot,
+  normalizeOpenAiToolResult,
+} from './components/host-bridge.js';
 
 const COMPACT_BREAKPOINT = 640;
 
@@ -86,7 +94,7 @@ const state = {
   drag: null,
 };
 
-const app = new App({ name: 'Nagi Team Control Panel', version: '2.6.1' }, {});
+const app = new App({ name: 'Nagi Team Control Panel', version: '2.6.2' }, {});
 let toastTimer = null;
 let lastCockpitSnapshot;
 
@@ -160,37 +168,50 @@ function enqueueMutation(fn) {
   return run;
 }
 
+const VALID_TABS = new Set(['quotas', 'agents', 'tasks', 'arena', 'health']);
+let initialTabApplied = false;
+let userSelectedTab = false;
+
+function applyInitialTabOnce(tab) {
+  if (initialTabApplied || userSelectedTab) return;
+  if (typeof tab === 'string' && VALID_TABS.has(tab)) {
+    state.tab = tab;
+    initialTabApplied = true;
+  }
+}
+
 function applyServerState(nextData, { isMutation = false } = {}) {
-  if (!nextData) return;
-  const incomingRev = Number(nextData?.config?.revision || 0);
-  if (incomingRev > appliedRevision) appliedRevision = incomingRev;
+  if (!isDashboardSnapshot(nextData)) return false;
+  const incomingRev = Number(nextData?.config?.revision);
+  const validRev = Number.isFinite(incomingRev) && incomingRev > 0;
   if (state.data?.config) {
+    const isStaleRead = !isMutation && appliedRevision > 0 && (!validRev || incomingRev < appliedRevision);
+    if (isStaleRead) return false;
     // P0-A:
     // 1. Non-mutation reads NEVER clobber in-flight or newer local edits.
     // 2. While additional mutations are still queued (inFlightMutations > 1), intermediate responses
     //    must NOT flash-overwrite the optimistic config of later queued toggles!
     const hasQueuedFollowups = isMutation ? inFlightMutations > 1 : inFlightMutations > 0;
-    const isStaleRead = !isMutation && incomingRev > 0 && incomingRev < appliedRevision;
-    if (hasQueuedFollowups || isStaleRead) {
+    if (hasQueuedFollowups) {
       const preservedConfig = state.data.config;
       state.data = { ...nextData, config: preservedConfig };
-      return;
+      return true;
     }
   }
+  if (validRev && incomingRev > appliedRevision) appliedRevision = incomingRev;
   state.data = nextData;
+  return true;
 }
 
 const APP_GATEWAY_NAMES = new Set(['nagi_config_manage', 'nagi_registry_ops', 'nagi_runtime_ops', 'nagi_arena_ops']);
 const PANEL_SESSION_TOKEN =
   (typeof document !== 'undefined' && document.querySelector('meta[name="nagi-panel-token"]')?.content) || '';
-const IS_HTTP_FALLBACK =
-  typeof window !== 'undefined' &&
-  window.self === window.top &&
-  /^https?:$/i.test(window.location?.protocol || '');
+const IS_HTTP_FALLBACK = detectHttpFallback();
+let activeBridgeMode = IS_HTTP_FALLBACK ? 'http' : 'mcp-app';
 
 async function invokeServerTool(name, args = {}) {
   const finalArgs = APP_GATEWAY_NAMES.has(name) ? { ...args, panelToken: PANEL_SESSION_TOKEN } : args;
-  if (IS_HTTP_FALLBACK) {
+  if (activeBridgeMode === 'http' || IS_HTTP_FALLBACK) {
     const resp = await fetch('/api/rpc', {
       method: 'POST',
       headers: {
@@ -204,6 +225,17 @@ async function invokeServerTool(name, args = {}) {
       throw new Error(data?.error || data?.content?.find((item) => item.type === 'text')?.text || `HTTP ${resp.status}`);
     }
     return data;
+  }
+  if (activeBridgeMode === 'openai' && hasOpenAiBridge()) {
+    const raw = await window.openai.callTool(name, finalArgs);
+    const normalized = normalizeOpenAiToolResult(raw);
+    if (normalized?.isError) {
+      throw new Error(normalized.content?.find((item) => item.type === 'text')?.text || '服务端操作失败');
+    }
+    return normalized;
+  }
+  if (activeBridgeMode === 'disconnected') {
+    throw new Error('控制面板尚未连接到宿主桥接，请重新打开面板');
   }
   return app.callServerTool({ name, arguments: finalArgs });
 }
@@ -2444,6 +2476,7 @@ function bindEvents() {
   on('btnJumpAnomalyNarrow', 'click', () => {
     const liveGw = state.data.quotas.ofm.gatewayOnline === false ? { ofmGatewayOnline: false } : {};
     const hasBlocked = state.data.config.tasks.some((t) => evaluateTaskClient(state.data.config, t, liveGw).allBlocked);
+    userSelectedTab = true;
     state.tab = hasBlocked ? 'tasks' : 'health';
     render();
   });
@@ -2607,6 +2640,7 @@ function bindEvents() {
     persistConfig(cfg, '已开启多 Agent 协作');
   });
   on('jumpBlockedTasks', 'click', () => {
+    userSelectedTab = true;
     state.tab = 'tasks';
     render();
   });
@@ -2637,6 +2671,7 @@ function bindEvents() {
   );
   document.querySelectorAll('[data-tab]').forEach((btn) =>
     btn.addEventListener('click', () => {
+      userSelectedTab = true;
       state.tab = btn.dataset.tab;
       render();
     }),
@@ -3264,28 +3299,33 @@ function bindEvents() {
 /* ==================== Lifecycle & Boot ==================== */
 
 app.ontoolinput = () => {
+  if (activeBridgeMode !== 'mcp-app') return;
   if (!state.data) render();
 };
 app.ontoolresult = (result) => {
-  if (result?.structuredContent) {
-    applyServerState(result.structuredContent, { isMutation: false });
-    if (state.data?.initialTab) state.tab = state.data.initialTab;
+  if (activeBridgeMode !== 'mcp-app') return;
+  if (result?.structuredContent && applyServerState(result.structuredContent, { isMutation: false })) {
+    applyInitialTabOnce(result.structuredContent.initialTab);
     render();
   }
 };
 app.onhostcontextchanged = (ctx) => {
+  if (activeBridgeMode !== 'mcp-app') return;
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
 
 async function boot() {
-  document.addEventListener('pointerdown', e => {
+  const onPointerDown = (e) => {
     if (state.matrixModel && !e.target.closest('.model-popover,[data-matrix-model]')) closeModelPopover(state);
-  });
-  document.addEventListener('keydown', e => {
+  };
+  const onKeyDown = (e) => {
     if (state.matrixModel && e.key === 'Escape') closeModelPopover(state);
-  });
-  window.addEventListener('scroll', () => { if (state.matrixModel) positionModelPopover(); }, true);
+  };
+  const onScroll = () => { if (state.matrixModel) positionModelPopover(); };
+  document.addEventListener('pointerdown', onPointerDown);
+  document.addEventListener('keydown', onKeyDown);
+  window.addEventListener('scroll', onScroll, true);
   window.addEventListener('resize', positionModelPopover);
   const updateWidthMode = () => {
     const w = document.documentElement?.clientWidth || window.innerWidth;
@@ -3300,8 +3340,10 @@ async function boot() {
     }
   };
   window.addEventListener('resize', updateWidthMode);
+  let widthObserver = null;
   if (typeof ResizeObserver !== 'undefined' && document.body) {
-    new ResizeObserver(updateWidthMode).observe(document.body);
+    widthObserver = new ResizeObserver(updateWidthMode);
+    widthObserver.observe(document.body);
   }
 
   // Only check the small live snapshot between normal run polls.
@@ -3309,9 +3351,9 @@ async function boot() {
   const editingBalance = () => document.querySelector('#cbCalibrationForm:not([hidden]), #cbAccountForm:not([hidden]), #cbCheckinPanel:not([hidden])');
   const canRefreshQuota = () => state.tab === 'quotas' && !document.hidden && !inFlightMutations && !state.busy &&
     !editingBalance() && !document.activeElement?.matches('input,select,textarea');
-  setInterval(async () => {
+  const codexQuotaTimer = setInterval(async () => {
     const cx = state.data?.quotas?.codex;
-    if (!cx || checkingCodex || !canRefreshQuota()) return;
+    if (!cx || checkingCodex || activeBridgeMode === 'disconnected' || !canRefreshQuota()) return;
     checkingCodex = true;
     try {
       const res = await invokeServerTool('nagi_runtime_ops', {
@@ -3338,8 +3380,9 @@ async function boot() {
   // Live 1s ticker: fast 3s polling while active/draining, lightweight 15s discovery polling when idle & visible
   let pollTicks = 0;
   let idleTicks = 0;
-  setInterval(async () => {
-    if (!state.data) return;
+  let inFlightPoll = false;
+  const mainPollTimer = setInterval(async () => {
+    if (!state.data || activeBridgeMode === 'disconnected') return;
     const runs = state.data.activeRuns || [];
     const routes = state.data.health?.routes || {};
     const hasCooling = Object.keys(routes).some((k) => Boolean(getCooldown(k)));
@@ -3386,7 +3429,8 @@ async function boot() {
       shouldPoll = idleTicks % 15 === 0;
     }
 
-    if (shouldPoll && !state.saving && inFlightMutations === 0) {
+    if (shouldPoll && !inFlightPoll && !state.saving && inFlightMutations === 0) {
+      inFlightPoll = true;
       try {
         const res = await invokeServerTool('nagi_runtime_ops', { op: 'poll_runs', payload: {} });
         if (res?.structuredContent) {
@@ -3423,16 +3467,65 @@ async function boot() {
             (state.data.traces?.[0]?.runId || '') !== prevTraceId;
           if (changed && !state.drag && !document.activeElement?.closest('#codexPolicyForm') && !editingBalance()) render();
         }
-      } catch {}
+      } catch {
+      } finally {
+        inFlightPoll = false;
+      }
     }
   }, 1000);
 
+  let lastOpenAiToolOutput = null;
+  let heightObserver = null;
+  let heightRaf = null;
+  let initFallbackTimer = null;
+  const syncOpenAiGlobals = (event) => {
+    if (activeBridgeMode !== 'openai') return;
+    const oa = typeof window !== 'undefined' ? window.openai : null;
+    if (!oa) return;
+    const changedGlobals = event?.detail?.globals;
+    const hasFilter = Boolean(changedGlobals && typeof changedGlobals === 'object');
+    if (!hasFilter || 'theme' in changedGlobals) {
+      if (oa.theme) applyDocumentTheme(oa.theme);
+    }
+    if (!hasFilter || 'toolOutput' in changedGlobals || 'toolResponseMetadata' in changedGlobals) {
+      const initial = extractInitialOpenAiState(window);
+      if (initial && initial !== lastOpenAiToolOutput) {
+        lastOpenAiToolOutput = initial;
+        if (applyServerState(initial, { isMutation: false })) {
+          applyInitialTabOnce(initial.initialTab);
+          render();
+        }
+      }
+    }
+  };
+
+  const disposeLifecycle = () => {
+    clearInterval(codexQuotaTimer);
+    clearInterval(mainPollTimer);
+    if (initFallbackTimer) clearTimeout(initFallbackTimer);
+    if (heightRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(heightRaf);
+    if (heightObserver) heightObserver.disconnect();
+    if (widthObserver) widthObserver.disconnect();
+    document.removeEventListener('pointerdown', onPointerDown);
+    document.removeEventListener('keydown', onKeyDown);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', positionModelPopover);
+      window.removeEventListener('resize', updateWidthMode);
+      window.removeEventListener('openai:set_globals', syncOpenAiGlobals);
+    }
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', disposeLifecycle, { once: true });
+  }
+  app.onteardown = async () => {
+    disposeLifecycle();
+    return {};
+  };
+
   render();
   if (IS_HTTP_FALLBACK) {
-    const initialTab = new URLSearchParams(window.location.search).get('tab');
-    if (initialTab && ['quotas', 'agents', 'tasks', 'arena', 'health'].includes(initialTab)) {
-      state.tab = initialTab;
-    }
+    applyInitialTabOnce(new URLSearchParams(window.location.search).get('tab'));
     try {
       if (window.location.search) {
         window.history.replaceState(null, '', window.location.pathname);
@@ -3447,23 +3540,67 @@ async function boot() {
     }
     return;
   }
-  await app.connect();
-  state.hostCaps = app.getHostCapabilities?.() || {};
-  const ctx = app.getHostContext();
-  if (ctx?.theme) applyDocumentTheme(ctx.theme);
-  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 
-  setTimeout(async () => {
-    if (!state.data) {
+  const bridge = await connectHostBridge({ app, win: typeof window !== 'undefined' ? window : null });
+  activeBridgeMode = bridge.mode;
+  state.hostCaps = bridge.hostCaps || {};
+  if (bridge.hostContext?.theme) applyDocumentTheme(bridge.hostContext.theme);
+  if (bridge.hostContext?.styles?.variables) applyHostStyleVariables(bridge.hostContext.styles.variables);
+
+  if (activeBridgeMode === 'openai') {
+    if (typeof window !== 'undefined') {
+      window.addEventListener('openai:set_globals', syncOpenAiGlobals);
+    }
+    syncOpenAiGlobals(null);
+    const appContainer = document.getElementById('app');
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.openai?.notifyIntrinsicHeight === 'function' &&
+      typeof ResizeObserver !== 'undefined' &&
+      appContainer
+    ) {
+      let lastReportedHeight = 0;
+      const reportHeight = () => {
+        heightRaf = null;
+        const rawH = Math.ceil(appContainer.getBoundingClientRect().height || appContainer.scrollHeight || 0);
+        const clampedH = Math.min(4096, Math.max(320, rawH));
+        if (rawH > 0 && clampedH !== lastReportedHeight && Math.abs(clampedH - lastReportedHeight) >= 8) {
+          lastReportedHeight = clampedH;
+          try { window.openai.notifyIntrinsicHeight(clampedH); } catch {}
+        }
+      };
+      const scheduleHeight = () => {
+        if (heightRaf != null) return;
+        heightRaf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(reportHeight) : (reportHeight(), null);
+      };
+      heightObserver = new ResizeObserver(scheduleHeight);
+      heightObserver.observe(appContainer);
+      scheduleHeight();
+    }
+  }
+
+  if (activeBridgeMode === 'disconnected') {
+    const root = document.getElementById('app');
+    const detail = bridge.connectError?.message || '未检测到可用宿主桥接';
+    if (root) root.innerHTML = `<div class="shell"><div class="card">初始化失败：${esc(detail)}</div></div>`;
+    return;
+  }
+
+  initFallbackTimer = setTimeout(async () => {
+    if (!state.data && activeBridgeMode !== 'disconnected') {
       try {
         await callTool('nagi_config_manage', { action: 'get_state', payload: {} });
         render();
       } catch (err) {
         const root = document.getElementById('app');
-        if (root) root.innerHTML = `<div class="shell"><div class="card">初始化失败：${esc(err.message || err)}</div></div>`;
+        const detail = bridge.connectError ? `${err.message || err}（${bridge.connectError.message}）` : (err.message || err);
+        if (root) root.innerHTML = `<div class="shell"><div class="card">初始化失败：${esc(detail)}</div></div>`;
       }
     }
   }, 200);
 }
 
-boot();
+boot().catch((err) => {
+  const root = document.getElementById('app');
+  if (root) root.innerHTML = `<div class="shell"><div class="card">初始化异常：${esc(err?.message || err)}</div></div>`;
+});

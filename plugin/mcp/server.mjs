@@ -99,11 +99,14 @@ function verifyPanelToken(candidate) {
   }
 }
 
-function readUiHtml() {
+function readUiHtml({ httpFallback = false } = {}) {
   const htmlPath = process.env.NAGI_UI_HTML || DEFAULT_UI_HTML;
   const rawHtml = fs.readFileSync(htmlPath, 'utf8');
-  const metaTag = `<meta name="nagi-panel-token" content="${PANEL_SESSION_TOKEN}" />`;
-  return rawHtml.includes('</head>') ? rawHtml.replace('</head>', `  ${metaTag}\n</head>`) : `${metaTag}\n${rawHtml}`;
+  const metaTags = [
+    `<meta name="nagi-panel-token" content="${PANEL_SESSION_TOKEN}" />`,
+    ...(httpFallback ? ['<meta name="nagi-panel-http-mode" content="1" />'] : []),
+  ].join('\n  ');
+  return rawHtml.includes('</head>') ? rawHtml.replace('</head>', `  ${metaTags}\n</head>`) : `${metaTags}\n${rawHtml}`;
 }
 
 async function buildDashboardState({ activeProbe = false, syncCodex = true, promoteFlagship = false, cbSlotId } = {}) {
@@ -508,7 +511,7 @@ function readResultFile(dir, name) {
 }
 
 const server = new Server(
-  { name: 'nagi-team-control-panel', version: '2.6.1' },
+  { name: 'nagi-team-control-panel', version: '2.6.2' },
   { capabilities: { resources: {}, tools: {} } },
 );
 
@@ -519,7 +522,11 @@ server.setRequestHandler(ListResourcesRequestSchema, async () => ({
       name: 'Nagi Team Control Panel',
       description: '多 Agent 协作总开关、子 Agent 启停、任务表优先级与额度监控面板',
       mimeType: 'text/html;profile=mcp-app',
-      _meta: { ui: { prefersBorder: false } },
+      _meta: {
+        ui: { prefersBorder: false },
+        'openai/widgetPrefersBorder': false,
+        'openai/widgetDescription': 'Nagi Team 多 Agent 协作总开关、子 Agent 启停、任务表优先级与额度监控面板',
+      },
     },
   ],
 }));
@@ -536,6 +543,11 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
         uri: APP_URI,
         mimeType: 'text/html;profile=mcp-app',
         text: html,
+        _meta: {
+          ui: { prefersBorder: false },
+          'openai/widgetPrefersBorder': false,
+          'openai/widgetDescription': 'Nagi Team 多 Agent 协作总开关、子 Agent 启停、任务表优先级与额度监控面板',
+        },
       },
     ],
   };
@@ -545,8 +557,13 @@ const IS_SUBAGENT_PROCESS = process.env.NAGI_IS_SUBAGENT === '1';
 const SUBAGENT_LOCKED = IS_SUBAGENT_PROCESS;
 const SUBAGENT_HIDDEN_TOOLS = new Set(['nagi_dispatch', 'nagi_dispatch_batch']);
 const SUBAGENT_BLOCKED_INTERNAL_TOOLS = new Set([
+  'open_nagi_team_panel',
+  'nagi_toggle_hud',
   'nagi_dispatch',
   'nagi_dispatch_batch',
+  'nagi_refresh_quotas',
+  'nagi_probe_model',
+  'nagi_scan_ofm_models',
   'nagi_run_arena',
   'nagi_adopt_arena_result',
   'nagi_delete_arena',
@@ -596,6 +613,12 @@ const ALL_SERVER_TOOLS = [
       },
       _meta: {
         ui: { resourceUri: APP_URI },
+        'ui/resourceUri': APP_URI,
+        'openai/outputTemplate': APP_URI,
+        'openai/widgetAccessible': true,
+        'openai/resultCanProduceWidget': true,
+        'openai/toolInvocation/invoking': '正在打开 Nagi Team 控制面板…',
+        'openai/toolInvocation/invoked': 'Nagi Team 控制面板已就绪',
         'com.google.antigravity/ui': {
           entrypoints: [
             { type: 'aux_pane', title: 'Nagi Team' },
@@ -708,6 +731,7 @@ const ALL_SERVER_TOOLS = [
           enabled: { type: 'boolean', description: 'true=开启，false=关闭，留空则切换状态' },
         },
       },
+      _meta: { 'openai/widgetAccessible': true },
     },
 
     // === 2. 面板私有收敛网关工具（4 个，仅 UI iframe 可见） ===
@@ -741,7 +765,7 @@ const ALL_SERVER_TOOLS = [
           panelToken: { type: 'string', description: '由控制面板 UI 资源动态注入的会话授权令牌' },
         },
       },
-      _meta: { ui: { visibility: ['app'] } },
+      _meta: { ui: { visibility: ['app'] }, 'openai/visibility': 'private', 'openai/widgetAccessible': true },
     },
     {
       name: 'nagi_registry_ops',
@@ -773,7 +797,7 @@ const ALL_SERVER_TOOLS = [
           panelToken: { type: 'string', description: '由控制面板 UI 资源动态注入的会话授权令牌' },
         },
       },
-      _meta: { ui: { visibility: ['app'] } },
+      _meta: { ui: { visibility: ['app'] }, 'openai/visibility': 'private', 'openai/widgetAccessible': true },
     },
     {
       name: 'nagi_runtime_ops',
@@ -791,7 +815,7 @@ const ALL_SERVER_TOOLS = [
           panelToken: { type: 'string', description: '由控制面板 UI 资源动态注入的会话授权令牌' },
         },
       },
-      _meta: { ui: { visibility: ['app'] } },
+      _meta: { ui: { visibility: ['app'] }, 'openai/visibility': 'private', 'openai/widgetAccessible': true },
     },
     {
       name: 'nagi_arena_ops',
@@ -809,7 +833,7 @@ const ALL_SERVER_TOOLS = [
           panelToken: { type: 'string', description: '由控制面板 UI 资源动态注入的会话授权令牌' },
         },
       },
-      _meta: { ui: { visibility: ['app'] } },
+      _meta: { ui: { visibility: ['app'] }, 'openai/visibility': 'private', 'openai/widgetAccessible': true },
     },
 ];
 
@@ -962,8 +986,11 @@ const NON_WEBVIEW_CLIENT_RE = /^(claude|codex|opencode|cursor|windsurf|cline|aid
 const MAX_HTTP_RPC_BODY_BYTES = 256 * 1024;
 const LAUNCH_CODE_TTL_MS = 60_000;
 const pendingLaunchCodes = new Map();
+const VALID_PANEL_TABS = new Set(['quotas', 'agents', 'tasks', 'arena', 'health']);
+const CODEX_CLIENT_RE = /^codex(?:$|[-_\s/]|-mcp|-cli|-desktop)/i;
 let localPanelServer = null;
 let localPanelPort = null;
+let localPanelServerPromise = null;
 
 function issuePanelLaunchCode() {
   const now = Date.now();
@@ -987,16 +1014,65 @@ function consumePanelLaunchCode(code) {
   return true;
 }
 
-function isNonWebviewHost() {
-  if (process.env.NAGI_PANEL_HTTP_FALLBACK === '1') return true;
+function hasInlineUiCapability(caps) {
+  if (!caps || typeof caps !== 'object') return false;
+  const mcpUi = caps?.extensions?.['io.modelcontextprotocol/ui'];
+  if (mcpUi && typeof mcpUi === 'object') {
+    if (Array.isArray(mcpUi.mimeTypes)) {
+      return mcpUi.mimeTypes.includes('text/html;profile=mcp-app');
+    }
+    // Legacy/minimal clients that declare `extensions["io.modelcontextprotocol/ui"]: {}`
+    return true;
+  }
+  const expMcpUi = caps?.experimental?.['io.modelcontextprotocol/ui'];
+  if (expMcpUi && typeof expMcpUi === 'object') {
+    if (Array.isArray(expMcpUi.mimeTypes)) {
+      return expMcpUi.mimeTypes.includes('text/html;profile=mcp-app');
+    }
+    return true;
+  }
+  return Boolean(
+    caps?.extensions?.['openai/apps'] ||
+      caps?.experimental?.ui ||
+      caps?.experimental?.openaiApps ||
+      caps?.experimental?.mcpApps,
+  );
+}
+
+function isCodexClient() {
   try {
-    const caps = server.getClientCapabilities?.() || {};
-    if (caps?.extensions?.['io.modelcontextprotocol/ui'] || caps?.experimental?.ui) return false;
     const info = server.getClientVersion?.() || {};
-    return NON_WEBVIEW_CLIENT_RE.test(String(info.name || ''));
+    return CODEX_CLIENT_RE.test(String(info.name || '').trim());
   } catch {
     return false;
   }
+}
+
+function getPanelHostFallbackMode() {
+  if (process.env.NAGI_PANEL_HTTP_FALLBACK === '0') {
+    return { useHttpFallback: false, reason: 'disabled-by-env' };
+  }
+  if (process.env.NAGI_PANEL_HTTP_FALLBACK === '1') {
+    return { useHttpFallback: true, reason: 'forced-by-env' };
+  }
+  try {
+    const caps = server.getClientCapabilities?.() || {};
+    if (hasInlineUiCapability(caps)) {
+      return { useHttpFallback: false, reason: 'inline-ui-capable' };
+    }
+    const info = server.getClientVersion?.() || {};
+    const name = String(info.name || '').trim();
+    if (NON_WEBVIEW_CLIENT_RE.test(name) || CODEX_CLIENT_RE.test(name)) {
+      return { useHttpFallback: true, reason: 'missing-ui-capability' };
+    }
+    return { useHttpFallback: false, reason: 'default-webview' };
+  } catch {
+    return { useHttpFallback: false, reason: 'default-webview' };
+  }
+}
+
+function isNonWebviewHost() {
+  return getPanelHostFallbackMode().useHttpFallback;
 }
 
 function readHttpJsonBody(req, maxBytes = MAX_HTTP_RPC_BODY_BYTES) {
@@ -1036,83 +1112,83 @@ async function ensureLocalPanelServer() {
   if (localPanelServer && localPanelPort) {
     return { port: localPanelPort, baseUrl: `http://127.0.0.1:${localPanelPort}` };
   }
-  const srv = http.createServer(async (req, res) => {
-    const sendJson = (code, data) => {
-      res.writeHead(code, {
-        'content-type': 'application/json; charset=utf-8',
-        'cache-control': 'no-store',
-        'x-content-type-options': 'nosniff',
-      });
-      res.end(JSON.stringify(data));
-    };
-    try {
-      const baseOrigin = `http://127.0.0.1:${localPanelPort}`;
-      const url = new URL(req.url || '/', baseOrigin);
-      if (req.method === 'GET' && url.pathname === '/') {
-        const launchCode = url.searchParams.get('launch') || '';
-        const fallbackToken = url.searchParams.get('token') || '';
-        let authorized = consumePanelLaunchCode(launchCode);
-        if (!authorized && fallbackToken) {
-          try {
-            verifyPanelToken(fallbackToken);
-            authorized = true;
-          } catch {
-            authorized = false;
-          }
-        }
-        if (!authorized) {
-          res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
-          res.end('403 未授权：无效或已过期的面板启动凭证');
-          return;
-        }
-        const html = readUiHtml();
-        res.writeHead(200, {
-          'content-type': 'text/html; charset=utf-8',
+  if (localPanelServerPromise) {
+    return localPanelServerPromise;
+  }
+  localPanelServerPromise = (async () => {
+    const srv = http.createServer(async (req, res) => {
+      const sendJson = (code, data) => {
+        res.writeHead(code, {
+          'content-type': 'application/json; charset=utf-8',
           'cache-control': 'no-store',
           'x-content-type-options': 'nosniff',
-          'x-frame-options': 'DENY',
         });
-        res.end(html);
-        return;
-      }
-      if (req.method === 'POST' && url.pathname === '/api/rpc') {
-        const origin = req.headers.origin;
-        if (origin && origin !== baseOrigin) {
-          sendJson(403, { isError: true, error: '403 跨源请求已拒绝' });
+        res.end(JSON.stringify(data));
+      };
+      try {
+        const baseOrigin = `http://127.0.0.1:${localPanelPort}`;
+        const url = new URL(req.url || '/', baseOrigin);
+        if (req.method === 'GET' && url.pathname === '/') {
+          const launchCode = url.searchParams.get('launch') || '';
+          const authorized = consumePanelLaunchCode(launchCode);
+          if (!authorized) {
+            res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+            res.end('403 未授权：无效或已过期的面板启动凭证');
+            return;
+          }
+          const html = readUiHtml({ httpFallback: true });
+          res.writeHead(200, {
+            'content-type': 'text/html; charset=utf-8',
+            'cache-control': 'no-store',
+            'x-content-type-options': 'nosniff',
+            'x-frame-options': 'DENY',
+          });
+          res.end(html);
           return;
         }
-        const body = await readHttpJsonBody(req);
-        const toolName = typeof body?.name === 'string' ? body.name.trim() : '';
-        if (!HTTP_RPC_ALLOWED_TOOLS.has(toolName)) {
-          sendJson(403, { isError: true, error: `403 本地 HTTP 面板仅允许调用受控网关工具：${toolName || '(空)'}` });
+        if (req.method === 'POST' && url.pathname === '/api/rpc') {
+          const origin = req.headers.origin;
+          if (origin && origin !== baseOrigin) {
+            sendJson(403, { isError: true, error: '403 跨源请求已拒绝' });
+            return;
+          }
+          const body = await readHttpJsonBody(req);
+          const toolName = typeof body?.name === 'string' ? body.name.trim() : '';
+          if (!HTTP_RPC_ALLOWED_TOOLS.has(toolName)) {
+            sendJson(403, { isError: true, error: `403 本地 HTTP 面板仅允许调用受控网关工具：${toolName || '(空)'}` });
+            return;
+          }
+          const rawArgs = isPlainObject(body?.arguments) ? { ...body.arguments } : {};
+          const headerToken = typeof req.headers['x-nagi-panel-token'] === 'string' ? req.headers['x-nagi-panel-token'] : '';
+          const token = typeof rawArgs.panelToken === 'string' && rawArgs.panelToken ? rawArgs.panelToken : headerToken;
+          verifyPanelToken(token);
+          if (toolName !== 'nagi_toggle_hud') rawArgs.panelToken = token;
+          const result = await executeToolRequest(toolName, rawArgs);
+          sendJson(200, result);
           return;
         }
-        const rawArgs = isPlainObject(body?.arguments) ? { ...body.arguments } : {};
-        const headerToken = typeof req.headers['x-nagi-panel-token'] === 'string' ? req.headers['x-nagi-panel-token'] : '';
-        const token = typeof rawArgs.panelToken === 'string' && rawArgs.panelToken ? rawArgs.panelToken : headerToken;
-        verifyPanelToken(token);
-        if (toolName !== 'nagi_toggle_hud') rawArgs.panelToken = token;
-        const result = await executeToolRequest(toolName, rawArgs);
-        sendJson(200, result);
-        return;
+        sendJson(404, { isError: true, error: 'Not Found' });
+      } catch (err) {
+        const code = Number(err?.statusCode) || (/^403\b/.test(String(err?.message || '')) ? 403 : 500);
+        sendJson(code, { isError: true, error: err?.message || String(err), content: [{ type: 'text', text: err?.message || String(err) }] });
       }
-      sendJson(404, { isError: true, error: 'Not Found' });
-    } catch (err) {
-      const code = Number(err?.statusCode) || (/^403\b/.test(String(err?.message || '')) ? 403 : 500);
-      sendJson(code, { isError: true, error: err?.message || String(err), content: [{ type: 'text', text: err?.message || String(err) }] });
-    }
-  });
-  await new Promise((resolve, reject) => {
-    srv.once('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      localPanelPort = typeof addr === 'object' && addr ? addr.port : null;
-      localPanelServer = srv;
-      if (typeof srv.unref === 'function') srv.unref();
-      resolve();
     });
+    await new Promise((resolve, reject) => {
+      srv.once('error', reject);
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        localPanelPort = typeof addr === 'object' && addr ? addr.port : null;
+        localPanelServer = srv;
+        if (typeof srv.unref === 'function') srv.unref();
+        resolve();
+      });
+    });
+    return { port: localPanelPort, baseUrl: `http://127.0.0.1:${localPanelPort}` };
+  })().catch((err) => {
+    localPanelServerPromise = null;
+    throw err;
   });
-  return { port: localPanelPort, baseUrl: `http://127.0.0.1:${localPanelPort}` };
+  return localPanelServerPromise;
 }
 
 function launchStandalonePanelWindow(url) {
@@ -1169,20 +1245,30 @@ async function executeToolRequest(rawName, rawArgs) {
 
   if (name === 'open_nagi_team_panel') {
     const state = await buildDashboardState({ activeProbe: false });
-    if (args?.tab) state.initialTab = args.tab;
+    const safeTab = typeof args?.tab === 'string' && VALID_PANEL_TABS.has(args.tab) ? args.tab : null;
+    if (safeTab) state.initialTab = safeTab;
     let extraNote = '';
-    if (args?.openBrowser === true || isNonWebviewHost()) {
+    const fallback = getPanelHostFallbackMode();
+    if (args?.openBrowser === true || fallback.useHttpFallback) {
       const { baseUrl } = await ensureLocalPanelServer();
       const launchCode = issuePanelLaunchCode();
-      const tabParam = args?.tab ? `&tab=${encodeURIComponent(String(args.tab))}` : '';
+      const tabParam = safeTab ? `&tab=${encodeURIComponent(safeTab)}` : '';
       const panelUrl = `${baseUrl}/?launch=${encodeURIComponent(launchCode)}${tabParam}`;
       const launch = launchStandalonePanelWindow(panelUrl);
       state.localPanel = { url: panelUrl, baseUrl, oneTimeLaunch: true, ...launch };
       extraNote = `\n本地独立面板地址（一次性启动链接，60 秒内有效）：${panelUrl}`;
+      if (fallback.reason === 'missing-ui-capability' && isCodexClient()) {
+        extraNote += '\n提示：当前 Codex 客户端未声明兼容的内嵌 MCP Apps 能力，已自动启用独立面板；部分 Codex 桌面端版本可在 ~/.codex/config.toml 的 [features] 下尝试启用 enable_mcp_apps = true 后重启。';
+      }
     }
     return {
       content: [{ type: 'text', text: `${summarizeForModel(state)}${extraNote}` }],
       structuredContent: state,
+      _meta: {
+        ui: { resourceUri: APP_URI },
+        'ui/resourceUri': APP_URI,
+        'openai/outputTemplate': APP_URI,
+      },
     };
   }
 
@@ -1950,6 +2036,7 @@ function cleanupServerResources() {
     } catch {}
     localPanelServer = null;
     localPanelPort = null;
+    localPanelServerPromise = null;
   }
 }
 server.onclose = cleanupServerResources;
